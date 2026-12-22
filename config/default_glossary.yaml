@@ -1,0 +1,60 @@
+# Default glossary for Hybrid Translation Service (EN/CJK -> VI)
+# Loaded when GLOSSARY_PATH points here; merged with per-request glossary overrides.
+
+version: "1.0.0"
+
+do_not_translate:
+  - main
+  - master
+  - API
+  - REST
+  - GraphQL
+  - JSON
+  - YAML
+  - SQL
+  - Redis
+  - PostgreSQL
+  - FastAPI
+  - Docker
+  - Kubernetes
+  - GitHub
+  - OAuth2
+  - JWT
+  - SSE
+
+terms:
+  # English IT & Engineering (priority)
+  "deployment pipeline": "luồng triển khai"
+  "CI/CD pipeline": "quy trình CI/CD"
+  "pull request": "yêu cầu gộp mã (PR)"
+  "code review": "duyệt mã nguồn"
+  "rate limit": "giới hạn tần suất"
+  "circuit breaker": "cơ chế ngắt mạch"
+  "translation memory": "bộ nhớ dịch"
+  "hallucination": "ảo giác (bịa nội dung)"
+  "latency": "độ trễ"
+  "prompt injection": "tấn công chèn chỉ lệnh"
+  "fallback": "chuyển sang phương án dự phòng"
+  "micro-service": "vi dịch vụ"
+  "load balancer": "bộ cân bằng tải"
+  "tech stack": "nền tảng công nghệ"
+  "onboarding": "hội nhập nhân sự mới"
+  "stakeholder": "bên liên quan"
+  "circle back": "quay lại trao đổi sau"
+
+  # Japanese
+  "お疲れ様でした": "Hôm nay vất vả rồi"
+  "仕様書": "tài liệu đặc tả"
+  "本番環境": "môi trường vận hành chính thức (production)"
+
+  # Korean
+  "배포": "triển khai"
+  "회의록": "biên bản cuộc họp"
+  "담당자": "người phụ trách"
+
+  # Chinese (Simplified & Traditional)
+  "部署": "triển khai"
+  "接口": "giao diện lập trình (API)"
+  "資料庫": "cơ sở dữ liệu"
+  "数据库": "cơ sở dữ liệu"
+  "高并发": "đồng thời cao (high concurrency)"

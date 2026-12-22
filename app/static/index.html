@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Translate — Dịch Văn Bản & Tài Liệu</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Minimalist Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">文</div>
+        <div>
+          <h1>AI Translate</h1>
+          <p class="brand-sub">Dịch hai chiều Việt ↔ Anh • Nhật • Hàn • Trung</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="historyBtn" class="pill-btn" type="button" title="Lịch sử dịch gần đây">
+          <span>Lịch sử</span>
+          <span class="badge-count" id="historyCount">0</span>
+        </button>
+        <button id="themeBtn" class="icon-btn" type="button" title="Đổi giao diện Sáng / Tối" aria-label="Đổi giao diện">
+          🌙
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Workspace -->
+    <main class="workspace" id="workspaceRoot">
+      <!-- Clean Single-Row Toolbar: Tab Switch + Source <-> Target + Tone + Glossary + Internal -->
+      <section class="toolbar" aria-label="Tùy chọn dịch">
+        <div class="toolbar-left">
+          <!-- Input Type Switch: Text vs Document -->
+          <div class="tab-switch" role="tablist" aria-label="Loại dịch">
+            <button type="button" id="tabTextBtn" class="tab-btn active" role="tab" aria-selected="true">
+              Văn bản
+            </button>
+            <button type="button" id="tabDocBtn" class="tab-btn" role="tab" aria-selected="false">
+              Tài liệu (PDF, Word)
+            </button>
+          </div>
+
+          <!-- Bidirectional Language Pair Selector -->
+          <div class="lang-pair">
+            <select id="sourceLangSelect" class="lang-select" aria-label="Ngôn ngữ nguồn">
+              <option value="auto" selected>Tự động</option>
+              <option value="vi">Tiếng Việt</option>
+              <option value="en">Tiếng Anh</option>
+              <option value="ja">Tiếng Nhật</option>
+              <option value="ko">Tiếng Hàn</option>
+              <option value="zh-CN">Trung (Giản)</option>
+              <option value="zh-TW">Trung (Phồn)</option>
+            </select>
+
+            <button type="button" id="swapLangBtn" class="swap-btn" title="Đảo chiều ngôn ngữ" aria-label="Đảo chiều dịch">
+              ⇄
+            </button>
+
+            <select id="targetLangSelect" class="lang-select" aria-label="Ngôn ngữ đích">
+              <option value="vi" selected>Tiếng Việt</option>
+              <option value="en">Tiếng Anh</option>
+              <option value="ja">Tiếng Nhật</option>
+              <option value="ko">Tiếng Hàn</option>
+              <option value="zh-CN">Trung (Giản)</option>
+              <option value="zh-TW">Trung (Phồn)</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- Compact Controls: Tone, Glossary Toggle, Internal Toggle -->
+        <div class="toolbar-right">
+          <label class="select-wrap" title="Chọn văn phong bản dịch">
+            <span>Văn phong:</span>
+            <select id="tonePreset">
+              <option value="">Tự nhiên</option>
+              <option value="Trang trọng, chuyên nghiệp, phù hợp email công sở và báo cáo">Trang trọng</option>
+              <option value="Thân mật, tự nhiên như giao tiếp đồng nghiệp hoặc hội thoại đời thường">Thân mật</option>
+              <option value="Chính xác, súc tích theo văn phong tài liệu kỹ thuật phần mềm (IT)">Kỹ thuật</option>
+              <option value="custom">Tùy chỉnh...</option>
+            </select>
+          </label>
+
+          <button type="button" id="glossaryToggleBtn" class="pill-btn" title="Từ điển thuật ngữ & từ giữ nguyên không dịch">
+            <span>Từ điển</span>
+            <span class="badge-count hidden" id="glossaryCountBadge">0</span>
+          </button>
+
+          <label class="toggle-chip" id="internalToggleWrap" title="Bật để dịch hoàn toàn trên máy chủ nội bộ, không gửi ra ngoài">
+            <input type="checkbox" id="internalModeCheck" />
+            <span>Nội bộ</span>
+          </label>
+        </div>
+      </section>
+
+      <!-- Custom Tone Input (only shown when Tone = "Tùy chỉnh...") -->
+      <div id="customToneRow" class="sub-bar hidden">
+        <input
+          type="text"
+          id="toneCustom"
+          class="text-input full-width"
+          placeholder="Nhập yêu cầu văn phong (VD: Giọng văn báo chí khách quan, ngắn gọn...)"
+        />
+      </div>
+
+      <!-- Compact Glossary Panel (hidden by default) -->
+      <section id="glossaryPanel" class="glossary-panel hidden" aria-label="Từ điển thuật ngữ">
+        <div class="glossary-grid">
+          <div class="adv-card">
+            <div class="adv-header-row">
+              <span class="adv-title">Thuật ngữ ưu tiên</span>
+              <button type="button" id="addGlossaryRowBtn" class="mini-btn">+ Thêm</button>
+            </div>
+            <div id="glossaryRows" class="glossary-rows"></div>
+          </div>
+
+          <div class="adv-card">
+            <label class="adv-title" for="dntInput">Giữ nguyên không dịch</label>
+            <input
+              type="text"
+              id="dntInput"
+              class="text-input"
+              placeholder="Cách nhau bởi dấu phẩy (VD: ACME, ProjectX, v2.4)"
+            />
+          </div>
+        </div>
+      </section>
+
+      <!-- Subtle Internal Mode Ribbon -->
+      <div id="internalRibbon" class="internal-ribbon hidden">
+        <strong>Chế độ Nội bộ đang bật:</strong> Dữ liệu chỉ được xử lý trên máy chủ nội bộ, không gửi ra ngoài.
+      </div>
+
+      <!-- VIEW 1: Two-Pane Text Translation Area -->
+      <section id="textWorkspace" class="panes">
+        <!-- Source Pane -->
+        <div class="pane source-pane">
+          <div class="pane-header">
+            <div class="pane-title-group">
+              <span class="pane-title" id="sourcePaneTitle">Văn bản gốc</span>
+              <span id="detectedChip" class="meta-chip hidden"></span>
+            </div>
+            <div class="pane-tools">
+              <button type="button" id="pasteBtn" class="mini-btn" title="Dán từ clipboard">Dán</button>
+              <button type="button" id="clearBtn" class="mini-btn" title="Xóa nội dung">Xóa</button>
+            </div>
+          </div>
+
+          <textarea
+            id="sourceText"
+            class="editor-area"
+            placeholder="Nhập hoặc dán văn bản cần dịch...&#10;&#10;Nhấn Ctrl + Enter để dịch nhanh."
+            spellcheck="false"
+          ></textarea>
+
+          <div class="pane-footer">
+            <div class="counters">
+              <span id="wordCount">0 từ</span>
+              <span>•</span>
+              <span id="charCount">0 ký tự</span>
+            </div>
+            <div class="translate-actions">
+              <button type="button" id="stopBtn" class="secondary-btn hidden">Dừng</button>
+              <button type="button" id="translateBtn" class="primary-btn">
+                <span id="translateBtnLabel">Dịch sang Tiếng Việt</span>
+                <kbd>Ctrl+↵</kbd>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Target Pane -->
+        <div class="pane target-pane">
+          <div class="pane-header">
+            <div class="pane-title-group">
+              <span class="pane-title" id="targetPaneTitle">Tiếng Việt</span>
+              <span id="providerBadge" class="meta-chip hidden"></span>
+            </div>
+            <div class="pane-tools">
+              <button type="button" id="copyBtn" class="mini-btn" disabled>Sao chép</button>
+            </div>
+          </div>
+
+          <!-- Alerts (Mismatch / PII / Fallback / Warnings / Errors) -->
+          <div id="alertStack" class="alert-stack"></div>
+
+          <div id="outputWrap" class="output-wrap">
+            <div id="outputPlaceholder" class="output-placeholder">
+              Bản dịch sẽ hiển thị tại đây.
+            </div>
+            <div id="outputRaw" class="output-text hidden"></div>
+          </div>
+
+          <!-- Compact Metadata Footer -->
+          <div id="metaBar" class="meta-bar hidden">
+            <span class="meta-item" id="metaMode"></span>
+            <span class="meta-item" id="metaLatency"></span>
+            <span class="meta-item" id="metaCache"></span>
+          </div>
+          <div id="glossaryAppliedBar" class="glossary-applied hidden"></div>
+        </div>
+      </section>
+
+      <!-- VIEW 2: Structure-Preserving Document Translation & Side-by-Side Comparison -->
+      <section id="docWorkspace" class="doc-workspace hidden" aria-label="Dịch và đối chiếu tài liệu">
+        <input
+          type="file"
+          id="docFileInput"
+          class="hidden"
+          accept=".pdf,.docx,.doc,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        />
+
+        <!-- Upload & Progress Card (shown before completion) -->
+        <div id="docUploadCard" class="doc-card">
+          <!-- Step 1: Dropzone -->
+          <div id="docDropzone" class="doc-dropzone" tabindex="0" role="button" aria-label="Chọn hoặc kéo thả tài liệu">
+            <div class="doc-ext-badges">
+              <span class="ext-pill pdf">PDF</span>
+              <span class="ext-pill docx">DOCX</span>
+              <span class="ext-pill doc">DOC</span>
+            </div>
+            <h2 class="doc-drop-title">Kéo thả file vào đây hoặc bấm để chọn</h2>
+            <p class="doc-drop-sub">
+              Giữ nguyên bố cục trang, bảng biểu, hình ảnh, tiêu đề và định dạng gốc • Tối đa 25 MB
+            </p>
+          </div>
+
+          <!-- Step 2: Selected File & Progress -->
+          <div id="docActiveView" class="doc-active hidden">
+            <div class="doc-file-row">
+              <div class="doc-file-info">
+                <span id="docExtBadge" class="ext-pill pdf">PDF</span>
+                <div>
+                  <div id="docFileName" class="doc-filename">document.pdf</div>
+                  <div id="docFileMeta" class="doc-filemeta">0 KB</div>
+                </div>
+              </div>
+              <button type="button" id="docRemoveBtn" class="mini-btn" title="Chọn file khác">Đổi file</button>
+            </div>
+
+            <div id="docAlertStack" class="doc-alerts"></div>
+
+            <!-- Live Progress Bar -->
+            <div id="docProgressBox" class="doc-progress-box hidden">
+              <div class="doc-progress-header">
+                <span id="docProgressLabel">Đang phân tích cấu trúc tài liệu...</span>
+                <span id="docProgressPct">0%</span>
+              </div>
+              <div class="progress-track">
+                <div id="docProgressFill" class="progress-fill" style="width: 0%"></div>
+              </div>
+            </div>
+
+            <!-- Action Buttons -->
+            <div class="doc-actions">
+              <button type="button" id="docCancelBtn" class="secondary-btn hidden">Hủy</button>
+              <button type="button" id="docTranslateBtn" class="primary-btn">
+                <span id="docTranslateBtnLabel">Dịch tài liệu sang Tiếng Việt</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Step 3: Side-by-Side Document Comparison Workspace (NO auto-download!) -->
+        <div id="docCompareView" class="doc-compare hidden">
+          <!-- Comparison Control Header -->
+          <div class="compare-topbar">
+            <div class="compare-file-summary">
+              <span id="cmpExtBadge" class="ext-pill pdf">PDF</span>
+              <div>
+                <div class="compare-filenames">
+                  <span id="cmpOrigName">document.pdf</span>
+                  <span class="compare-arrow">→</span>
+                  <strong id="cmpOutName">document.vi.pdf</strong>
+                  <span id="cmpModeBadge" class="meta-chip">Công khai</span>
+                </div>
+                <div id="cmpMetaSub" class="doc-filemeta"></div>
+              </div>
+            </div>
+
+            <div class="compare-controls">
+              <!-- Zoom control (shown for PDF page layout view) -->
+              <div id="cmpZoomGroup" class="zoom-group">
+                <button type="button" id="cmpZoomOutBtn" class="mini-btn" title="Thu nhỏ">−</button>
+                <span id="cmpZoomLabel" class="zoom-label">100%</span>
+                <button type="button" id="cmpZoomInBtn" class="mini-btn" title="Phóng to">+</button>
+              </div>
+
+              <button type="button" id="cmpNewFileBtn" class="pill-btn">
+                File khác
+              </button>
+              <a id="docDownloadLink" class="primary-btn download-link" href="#" download>
+                Tải xuống bản dịch
+              </a>
+            </div>
+          </div>
+
+          <div id="cmpAlertStack" class="doc-alerts"></div>
+
+          <!-- Visual Side-by-Side Layout (PDF rendered pages OR Word structured paper, synced scroll) -->
+          <div id="cmpVisualPanes" class="compare-panes">
+            <div class="compare-pane">
+              <div class="pane-header">
+                <div class="pane-title-group">
+                  <span class="pane-title" id="cmpLeftTitle">Tài liệu gốc</span>
+                </div>
+                <span class="doc-filemeta">Di chuột vào đoạn văn để đối chiếu vị trí</span>
+              </div>
+              <div id="cmpLeftViewport" class="compare-viewport"></div>
+            </div>
+
+            <div class="compare-pane">
+              <div class="pane-header">
+                <div class="pane-title-group">
+                  <span class="pane-title" id="cmpRightTitle">Bản đã dịch</span>
+                </div>
+                <span id="cmpPageCountHint" class="doc-filemeta"></span>
+              </div>
+              <div id="cmpRightViewport" class="compare-viewport"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- History Drawer -->
+  <aside id="historyDrawer" class="drawer hidden" aria-label="Lịch sử dịch">
+    <div class="drawer-header">
+      <h2>Lịch sử dịch gần đây</h2>
+      <div class="drawer-actions">
+        <button type="button" id="clearHistoryBtn" class="mini-btn">Xóa tất cả</button>
+        <button type="button" id="closeHistoryBtn" class="icon-btn small" aria-label="Đóng">✕</button>
+      </div>
+    </div>
+    <p class="drawer-note">Lưu cục bộ trên trình duyệt. Các bản dịch ở chế độ <strong>Nội bộ</strong> hoặc chứa dữ liệu nhạy cảm không được lưu.</p>
+    <div id="historyList" class="history-list"></div>
+  </aside>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

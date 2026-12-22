@@ -1,0 +1,95 @@
+"""Provider abstraction layer (Adapter Pattern) for 2-mode Hybrid Translation."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+from typing import Literal
+
+ProviderKind = Literal["internal_llm", "public_llm"]
+
+
+class ProviderError(RuntimeError):
+    """Raised when a translation provider fails (timeout, HTTP, SSL, rate-limit, etc.)."""
+
+    def __init__(self, message: str, *, provider_name: str, retryable: bool = True) -> None:
+        super().__init__(message)
+        self.provider_name = provider_name
+        self.retryable = retryable
+
+
+class AllProvidersFailedError(RuntimeError):
+    """Raised when every allowed provider in the routing chain fails."""
+
+    def __init__(self, message: str, *, is_private: bool, errors: list[str]) -> None:
+        super().__init__(message)
+        self.is_private = is_private
+        self.errors = errors
+
+
+@dataclass(slots=True)
+class ProviderRequest:
+    """Normalized request passed to every TranslationProvider adapter."""
+
+    text: str
+    source_lang: str
+    target_lang: str = "vi"
+    tone: str | None = None
+    glossary_section: str = ""
+    previous_context: str | None = None
+    retry_note: str | None = None
+    temperature_override: float | None = None
+    metadata: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class ProviderResult:
+    """Normalized non-streaming response from a TranslationProvider."""
+
+    translated_text: str
+    provider_name: str
+    model_name: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+
+@dataclass(slots=True)
+class StreamDelta:
+    """Incremental chunk emitted by `translate_stream()`."""
+
+    text: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+    done: bool = False
+
+
+class TranslationProvider(ABC):
+    """Abstract base class implemented by Internal LLM and Public LLM adapters."""
+
+    name: str
+    kind: ProviderKind
+    backend: str
+    model_name: str
+    is_internal: bool
+    supports_streaming: bool
+    enabled: bool = True
+
+    @abstractmethod
+    async def translate(self, request: ProviderRequest) -> ProviderResult:
+        """Translate text and return the complete result."""
+
+    async def translate_stream(
+        self, request: ProviderRequest
+    ) -> AsyncIterator[StreamDelta]:
+        """Stream translated text deltas."""
+        result = await self.translate(request)
+        yield StreamDelta(
+            text=result.translated_text,
+            input_tokens=result.input_tokens,
+            output_tokens=result.output_tokens,
+            done=True,
+        )
+
+    async def healthcheck(self) -> bool:
+        return self.enabled
