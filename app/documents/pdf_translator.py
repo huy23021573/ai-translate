@@ -17,18 +17,35 @@ import asyncio
 import html
 import re
 import sys
-from dataclasses import dataclass
+import unicodedata
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from app.core.config import PaddleLayoutSettings
 from app.documents.batch_translator import (
     BatchSegmentTranslator,
     BatchTranslationStats,
+    DocumentContext,
     ProgressCallback,
     is_translatable_segment,
+    merge_stats,
 )
 from app.documents.docx_translator import DocumentFormatError
+from app.documents.inline_math import (
+    MATH_TOKEN_RE,
+    InlineMath,
+    fraction,
+    is_math_span,
+    renumber,
+    restore,
+    same_tokens,
+    shift_tokens,
+    tokenize_spans,
+)
 from app.documents.paddle_layout import (
     PaddleLayoutRegion,
     ScannedOcrBlock,
@@ -37,6 +54,7 @@ from app.documents.paddle_layout import (
     render_page_rgb_array,
 )
 from app.models.schemas import SourceLang, TargetLang, TranslationMode
+from app.pipeline.academic import is_academic, reference_flags, resolve_document_tone
 
 _CJK_CHAR_RE = re.compile(
     r"[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF]"
@@ -44,25 +62,81 @@ _CJK_CHAR_RE = re.compile(
 _BULLET_START_RE = re.compile(r"^\s*(?:[•●▪◦\-–—*]|\d+[.)]|[a-zA-Z][.)])\s+")
 
 
+# One real font family per category: `(regular, bold, italic, bold-italic)` by preference.
+# Without an explicit file MuPDF mixes a base font with a second one for Vietnamese accents,
+# which some PDF viewers fail to draw.
+_FONT_FILES: dict[str, tuple[tuple[str, str, str, str], ...]] = {
+    "sans": (
+        ("arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf"),
+        (
+            "LiberationSans-Regular.ttf", "LiberationSans-Bold.ttf",
+            "LiberationSans-Italic.ttf", "LiberationSans-BoldItalic.ttf",
+        ),
+        (
+            "DejaVuSans.ttf", "DejaVuSans-Bold.ttf",
+            "DejaVuSans-Oblique.ttf", "DejaVuSans-BoldOblique.ttf",
+        ),
+    ),
+    "serif": (
+        ("times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf"),
+        (
+            "LiberationSerif-Regular.ttf", "LiberationSerif-Bold.ttf",
+            "LiberationSerif-Italic.ttf", "LiberationSerif-BoldItalic.ttf",
+        ),
+    ),
+    "mono": (
+        ("consola.ttf", "consolab.ttf", "consolai.ttf", "consolaz.ttf"),
+        (
+            "LiberationMono-Regular.ttf", "LiberationMono-Bold.ttf",
+            "LiberationMono-Italic.ttf", "LiberationMono-BoldItalic.ttf",
+        ),
+    ),
+}
+
+
+@lru_cache(maxsize=1)
+def _find_font_files() -> dict[str, tuple[Path, ...]]:
+    """Locate the first complete font family of each category on this machine."""
+    if sys.platform == "win32":
+        roots = [Path(r"C:\Windows\Fonts")]
+    elif sys.platform == "darwin":
+        roots = [Path("/System/Library/Fonts"), Path("/Library/Fonts")]
+    else:
+        roots = [Path("/usr/share/fonts"), Path("/usr/local/share/fonts")]
+    available = {
+        f.name.lower(): f for root in roots if root.is_dir() for f in root.rglob("*.tt[fF]")
+    }
+    found: dict[str, tuple[Path, ...]] = {}
+    for category, families in _FONT_FILES.items():
+        for family in families:
+            paths = [available.get(name.lower()) for name in family]
+            if all(paths):
+                found[category] = tuple(path for path in paths if path is not None)
+                break
+    return found
+
+
 def _build_font_archive() -> Any:
-    """Create a PyMuPDF `Archive` pointing to available OS Unicode font folders."""
+    """Create a PyMuPDF `Archive` holding only the font files referenced by `_font_face_css`."""
     import pymupdf
 
-    candidates: list[str] = []
-    if sys.platform == "win32":
-        candidates.append(r"C:\Windows\Fonts")
-    elif sys.platform == "darwin":
-        candidates.extend(["/System/Library/Fonts", "/Library/Fonts"])
-    else:
-        candidates.extend(["/usr/share/fonts", "/usr/local/share/fonts"])
+    archive = pymupdf.Archive()
+    for paths in _find_font_files().values():
+        for path in paths:
+            archive.add((path.read_bytes(), path.name))
+    return archive
 
-    existing = [p for p in candidates if Path(p).is_dir()]
-    if not existing:
-        return pymupdf.Archive()
-    try:
-        return pymupdf.Archive(existing)
-    except Exception:
-        return pymupdf.Archive()
+
+def _font_face_css(target_lang: str, category: str) -> str:
+    """Return `@font-face` rules for Latin-script targets; CJK targets use the built-in CJK font."""
+    paths = _find_font_files().get(category)
+    if target_lang not in {"vi", "en"} or not paths:
+        return ""
+    styles = ("", "font-weight:bold;", "font-style:italic;", "font-weight:bold;font-style:italic;")
+    return "".join(
+        f"@font-face {{ font-family: doc-{category}; src: url({path.name}); {style} }} "
+        for path, style in zip(paths, styles)
+    )
 
 
 def _detect_font_category(font_name: str) -> str:
@@ -87,6 +161,8 @@ def _css_font_family(target_lang: str, category: str) -> str:
     if target_lang == "zh-CN":
         return '"Microsoft YaHei", SimSun, "PingFang SC", "Noto Sans CJK SC", sans-serif'
 
+    if category in _find_font_files():
+        return f"doc-{category}"
     if category == "mono":
         return 'Consolas, "Courier New", "Liberation Mono", monospace'
     if category == "serif":
@@ -153,6 +229,8 @@ class _PdfTextSlot:
     color_hex: str
     align: str
     bg_fill_rgb: tuple[float, float, float] | None = None
+    in_table: bool = False
+    math: list[InlineMath] = field(default_factory=list)
 
 
 def _detect_table_cells(
@@ -466,6 +544,7 @@ def _split_line_into_column_fragments(
     ln: dict[str, Any],
     table_cells: list[Any],
     v_lines: list[tuple[float, float, float]],
+    math_store: list[InlineMath],
 ) -> list[dict[str, Any]]:
     """Split a PDF line into independent column/cell fragments so table columns never merge."""
     import pymupdf
@@ -520,8 +599,10 @@ def _split_line_into_column_fragments(
     for cl in clusters:
         f_rect = pymupdf.Rect(cl[0]["bbox"])
         pieces: list[str] = []
+        math_pieces: list[tuple[str, dict[str, Any]]] = []
         best_w = -1
         dom_style = (11.0, False, False, "sans", 0)
+        full_size = max(float(sp.get("size") or 11.0) for sp in cl) * 0.82
 
         for idx, sp in enumerate(cl):
             sr = pymupdf.Rect(sp["bbox"])
@@ -538,22 +619,34 @@ def _split_line_into_column_fragments(
                     curr_first = (sp.get("text") or " ")[0]
                     if not (_CJK_CHAR_RE.search(prev_last) and _CJK_CHAR_RE.search(curr_first)):
                         pieces.append(" ")
+                        math_pieces.append((" ", cl[idx - 1]))
             f_rect |= sr
             txt = sp.get("text") or ""
             pieces.append(txt)
-            w = len(txt.strip())
+            math_pieces.append((txt, sp))
+            # A long subscript must not set the style of its line
+            w = len(txt.strip()) if float(sp.get("size") or 11.0) >= full_size else 0
             if w > best_w:
                 best_w = w
                 dom_style = _span_style(sp)
 
-        joined = "".join(pieces).strip()
+        joined = tokenize_spans(math_pieces, math_store).strip()
         if not joined:
             continue
 
         cell_idx = _find_containing_cell(f_rect, table_cells)
+        # Roots and sums are taller than the line: only its words tell where the line sits
+        words = [
+            sp for sp in cl
+            if float(sp.get("size") or 11.0) >= full_size and not is_math_span(sp)
+        ]
+        if words and len(words) < len(cl):
+            f_rect.y0 = min(sp["bbox"][1] for sp in words)
+            f_rect.y1 = max(sp["bbox"][3] for sp in words)
         fragments.append(
             {
                 "rect": f_rect,
+                "math_only": not words,
                 "text": joined,
                 "size": dom_style[0],
                 "bold": dom_style[1],
@@ -565,6 +658,130 @@ def _split_line_into_column_fragments(
         )
 
     return fragments
+
+
+_CAPTION_LABEL_RE = re.compile(
+    r"^(?:表|図|图|圖|표|그림|Table|Figure|Fig\.?)\s*(?:\d+|[A-Z])\s*[.:．：]?$", re.IGNORECASE
+)
+
+
+def _short_rules(page: Any) -> list[Any]:
+    """Thin horizontal strokes short enough to be a fraction bar or the top of a root sign."""
+    try:
+        drawings = page.get_drawings() or []
+    except Exception:  # noqa: BLE001 - damaged vector art must not stop the translation
+        return []
+    return [d["rect"] for d in drawings if d["rect"].height <= 1.5 and 2.0 <= d["rect"].width <= 80.0]
+
+
+def _join_fractions(
+    fragments: list[dict[str, Any]], rules: list[Any], math_store: list[InlineMath]
+) -> list[dict[str, Any]]:
+    """Turn the numerator and denominator around a short fraction bar into one `a/b` formula."""
+    result = list(fragments)
+    for bar in rules:
+        inside = [
+            f for f in result
+            if f["cell_idx"] is None
+            and f["rect"].x0 >= bar.x0 - 2.0
+            and f["rect"].x1 <= bar.x1 + 2.0
+            and f["rect"].y1 > bar.y0 - 6.0
+            and f["rect"].y0 < bar.y1 + 6.0
+        ]
+        above = [f for f in inside if (f["rect"].y0 + f["rect"].y1) / 2 < bar.y0]
+        below = [f for f in inside if (f["rect"].y0 + f["rect"].y1) / 2 > bar.y1]
+        if len(above) != 1 or len(below) != 1:
+            continue
+        top, bottom = above[0], below[0]
+        merged = {
+            **bottom,
+            "text": fraction(top["text"], bottom["text"], math_store),
+            "rect": top["rect"] | bottom["rect"] | bar,
+            "math_only": True,
+        }
+        result = [merged if f is bottom else f for f in result if f is not top]
+    return result
+
+
+def _join_inline_fragments(fragments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Rejoin pieces of one text line that wide spacing (justified words, inline code) split apart.
+
+    Only applies inside running text: a layout region holding at least three lines.
+    """
+    rows_by_region: dict[int, set[int]] = {}
+    for frag in fragments:
+        if frag["cell_idx"] is None and frag.get("region_id") is not None:
+            rows_by_region.setdefault(frag["region_id"], set()).add(round(frag["rect"].y1 / 6))
+
+    result: list[dict[str, Any]] = []
+    for frag in sorted(fragments, key=lambda f: f["rect"].x0):
+        region = frag.get("region_id")
+        target = None
+        if frag["cell_idx"] is None:
+            in_text = len(rows_by_region.get(region, ())) >= 3
+            for prev in result:
+                a, b = prev["rect"], frag["rect"]
+                size = max(prev["size"], frag["size"])
+                # A subscript under a superscript makes the rest of the line overlap its start
+                # A run-in heading: the next line starts under it and passes below this piece
+                run_in = b.width >= size * 12 and any(
+                    f["cell_idx"] is None
+                    and f.get("region_id") == region
+                    and abs(f["rect"].x0 - a.x0) <= 3.0
+                    and f["rect"].x1 > b.x0 + size * 3
+                    and size * 0.5 < f["rect"].y0 - a.y0 < size * 1.6
+                    for f in fragments
+                )
+                stacked = -size * 1.2 <= b.x0 - a.x1 < -1.0 and b.x1 > a.x1 and a.x0 < b.x0
+                if (
+                    prev["cell_idx"] is None
+                    and prev.get("region_id") == region
+                    and min(a.y1, b.y1) - max(a.y0, b.y0) >= min(a.height, b.height) * 0.6
+                    and (stacked or ((in_text or run_in) and -2.0 <= b.x0 - a.x1 <= size * 3))
+                ):
+                    target = prev
+                    break
+        if target is None:
+            result.append(dict(frag))
+            continue
+        if len(frag["text"]) > len(target["text"]):
+            for key in ("size", "bold", "italic", "cat", "color"):
+                target[key] = frag[key]
+        target["text"] = (
+            target["text"] + frag["text"]
+            if frag["rect"].x0 < target["rect"].x1 - 1.0
+            else _join_lines_smart([target["text"], frag["text"]])
+        )
+        rect = target["rect"] | frag["rect"]
+        if target.get("math_only") != frag.get("math_only"):
+            line = frag["rect"] if target.get("math_only") else target["rect"]
+            rect.y0, rect.y1 = line.y0, line.y1
+            target["math_only"] = False
+        target["rect"] = rect
+    result.sort(key=lambda f: (f["rect"].y0, f["rect"].x0))
+    return result
+
+
+def _attach_caption_labels(fragments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Join a separate `表 2` label with the caption text beside it, so they never overlap."""
+    result = list(fragments)
+    for label in fragments:
+        if label["cell_idx"] is not None or not _CAPTION_LABEL_RE.match(label["text"].strip()):
+            continue
+        box = label["rect"]
+        for other in result:
+            rect = other["rect"]
+            if (
+                other is not label
+                and other["cell_idx"] is None
+                and -1.0 <= rect.x0 - box.x1 <= label["size"] * 3
+                and min(rect.y1, box.y1) - max(rect.y0, box.y0) >= box.height * 0.5
+            ):
+                other["text"] = f"{label['text'].strip()} {other['text'].lstrip()}"
+                other["rect"] = rect | box
+                result = [f for f in result if f is not label]
+                break
+    return result
 
 
 def _can_merge_vertical_fragments(
@@ -647,6 +864,12 @@ def _can_merge_vertical_fragments(
     return True
 
 
+def _is_figure_cell(text: str) -> bool:
+    """True for a table value such as `28.4`, `2.3 · 10^19` or `—`, not for words."""
+    bare = MATH_TOKEN_RE.sub("0", text).strip()
+    return bool(re.search(r"\d", bare)) and len(bare) <= 24 and not re.search(r"[^\W\d_]{2}", bare)
+
+
 def _slots_from_scanned_ocr_blocks(
     page_rect: Any,
     page_index: int,
@@ -714,6 +937,7 @@ def _extract_page_slots(
     text_dict = page.get_text("dict")
     regions = layout_regions or []
 
+    math_store: list[InlineMath] = []
     all_fragments: list[dict[str, Any]] = []
     has_any_digital_span = False
     for b_idx, block in enumerate(text_dict.get("blocks") or []):
@@ -723,7 +947,9 @@ def _extract_page_slots(
             direction = ln.get("dir") or (1.0, 0.0)
             if abs(float(direction[0]) - 1.0) > 0.08 or abs(float(direction[1])) > 0.08:
                 continue
-            for frag in _split_line_into_column_fragments(ln, table_cells, v_lines):
+            for frag in _split_line_into_column_fragments(
+                ln, table_cells, v_lines, math_store
+            ):
                 has_any_digital_span = True
                 frag["block_idx"] = b_idx
                 frag["region_id"] = None
@@ -737,6 +963,9 @@ def _extract_page_slots(
                         frag["region_id"] = matched_reg.region_id
                         frag["region_rect"] = matched_reg.rect
                 all_fragments.append(frag)
+
+    all_fragments = _join_fractions(all_fragments, _short_rules(page), math_store)
+    all_fragments = _attach_caption_labels(_join_inline_fragments(all_fragments))
 
     if not all_fragments:
         if not has_any_digital_span and scanned_ocr_blocks:
@@ -778,9 +1007,21 @@ def _extract_page_slots(
     for _b_key, b_frags in by_bucket.items():
         b_frags.sort(key=lambda f: (round(f["rect"].y0, 1), round(f["rect"].x0, 1)))
         open_groups: list[list[dict[str, Any]]] = []
+        # In a table without borders, a line with figures beside it is a row of its own
+        figures = [f for f in b_frags if _is_figure_cell(f["text"])]
+        row_labels = {
+            id(f) for f in b_frags
+            if any(
+                g["rect"].x0 > f["rect"].x1 + 2.0
+                and abs((g["rect"].y0 + g["rect"].y1) - (f["rect"].y0 + f["rect"].y1)) <= 5.0
+                for g in figures
+            )
+        }
         for frag in b_frags:
             matched_group: list[dict[str, Any]] | None = None
             for grp in reversed(open_groups):
+                if id(grp[-1]) in row_labels and id(frag) in row_labels:
+                    continue
                 if _can_merge_vertical_fragments(grp, frag, h_lines):
                     matched_group = grp
                     break
@@ -805,7 +1046,9 @@ def _extract_page_slots(
     preliminary: list[dict[str, Any]] = []
     for grp in raw_groups:
         g_lines = grp["lines"]
-        joined_text = _join_lines_smart([item["text"] for item in g_lines])
+        joined_text, slot_math = renumber(
+            _join_lines_smart([item["text"] for item in g_lines]), math_store
+        )
         if not is_translatable_segment(joined_text):
             continue
 
@@ -821,6 +1064,7 @@ def _extract_page_slots(
                 "cell_idx": grp["cell_idx"],
                 "region_rect": grp.get("region_rect"),
                 "text": joined_text,
+                "math": slot_math,
                 "size": float(best_item["size"]),
                 "bold": bool(best_item["bold"]),
                 "italic": bool(best_item["italic"]),
@@ -831,6 +1075,11 @@ def _extract_page_slots(
 
     slots: list[_PdfTextSlot] = []
     all_rects = [p["rect"] for p in preliminary]
+    text_right = max((rect.x1 for rect in all_rects), default=page_rect.x1) + 4.0
+    # Left edges of running-text blocks: translated text must not grow into the next column
+    column_edges = [
+        p["rect"].x0 for p in preliminary if p["cell_idx"] is None and len(p["lines"]) >= 3
+    ]
 
     for idx, item in enumerate(preliminary):
         r = pymupdf.Rect(item["rect"])
@@ -841,7 +1090,7 @@ def _extract_page_slots(
         # Pass 1: Detect horizontal neighbors & vertical rule boundaries on the same band
         has_band_neighbor = False
         has_right_band_neighbor = False
-        right_limit = page_rect.x1 - 8.0
+        right_limit = min(page_rect.x1 - 8.0, text_right)
         left_limit = page_rect.x0 + 8.0
 
         for vx, vy0, vy1 in v_lines:
@@ -861,6 +1110,13 @@ def _extract_page_slots(
                 if other.x1 <= r.x0 + 1.0:
                     left_limit = max(left_limit, other.x1 + 2.5)
 
+        is_paragraph = cell_rect is None and (
+            len(g_lines) >= 3 or (len(g_lines) == 2 and r.width >= page_rect.width * 0.3)
+        )
+        for edge in column_edges:
+            if edge >= r.x1 - 1.0:
+                right_limit = min(right_limit, max(r.x1, edge - 6.0))
+
         # Pass 2: Compute horizontal box `[insert_x0, insert_x1]` and column alignment
         align = "left"
         insert_x0 = r.x0
@@ -874,6 +1130,9 @@ def _extract_page_slots(
             insert_x1 = min(right_limit, max(r.x1 + 12.0, reg_rect.x1 - 1.0))
         else:
             insert_x1 = min(right_limit, max(r.x1 + 36.0, r.x0 + r.width * 1.75))
+        if is_paragraph:
+            # Wrapped text already shows its column width
+            insert_x1 = min(max(r.x1, right_limit), r.x1 + 2.0)
 
         if cell_rect is not None:
             # Clamp strictly within detected table cell boundaries!
@@ -912,7 +1171,7 @@ def _extract_page_slots(
                     align = "center"
 
             # Borderless table column alignment detection using vertically aligned column peers
-            if align == "left" and has_band_neighbor and r.width < page_rect.width * 0.55:
+            if align == "left" and not is_paragraph and has_band_neighbor and r.width < page_rect.width * 0.3:
                 left_peers = 0
                 right_peers = 0
                 center_peers = 0
@@ -955,7 +1214,12 @@ def _extract_page_slots(
                         insert_x1 = min(right_limit, max(r.x1 + 44.0, r.x0 + r.width * 1.8))
 
             # Single-line / standalone centered page title or heading check
-            if align == "left" and not has_band_neighbor and r.width < page_rect.width * 0.8:
+            if (
+                align == "left"
+                and not is_paragraph
+                and not has_band_neighbor
+                and r.width < page_rect.width * 0.8
+            ):
                 lp_page = r.x0 - page_rect.x0
                 rp_page = page_rect.x1 - r.x1
                 if lp_page > 55.0 and rp_page > 55.0 and abs(lp_page - rp_page) <= 22.0:
@@ -1004,6 +1268,8 @@ def _extract_page_slots(
                 font_category=item["cat"],
                 color_hex=item["color"],
                 align=align,
+                in_table=c_idx is not None,
+                math=item["math"],
             )
         )
 
@@ -1017,18 +1283,22 @@ def _render_slot_onto_page(
     *,
     target_lang: str,
     archive: Any,
+    math: list[InlineMath] | None = None,
 ) -> None:
     escaped = html.escape(translated_text.strip()).replace("\n", "<br/>")
     if not escaped:
         return
+    escaped = restore(escaped, math or [], markup=True)
     if slot.is_bold:
         escaped = f"<b>{escaped}</b>"
     if slot.is_italic:
         escaped = f"<i>{escaped}</i>"
 
     font_family = _css_font_family(target_lang, slot.font_category)
-    css = (
-        f"* {{ font-family: {font_family}; "
+    font_faces = _font_face_css(target_lang, slot.font_category)
+    font_faces += "sub, sup { font-size: 0.68em; } "
+    css = font_faces + (
+        f"body {{ font-family: {font_family}; "
         f"font-size: {slot.font_size:.1f}pt; "
         f"color: {slot.color_hex}; "
         f"line-height: 1.16; "
@@ -1043,8 +1313,8 @@ def _render_slot_onto_page(
         scale_low=0.35,
     )
     if spare_h < 0:
-        tight_css = (
-            f"* {{ font-family: {font_family}; "
+        tight_css = font_faces + (
+            f"body {{ font-family: {font_family}; "
             f"font-size: {max(5.5, slot.font_size * 0.85):.1f}pt; "
             f"color: {slot.color_hex}; "
             f"line-height: 1.05; "
@@ -1058,6 +1328,375 @@ def _render_slot_onto_page(
             archive=archive,
             scale_low=0.18,
         )
+
+
+_SENTENCE_END_RE = re.compile(r"[.!?。！？．:：]\W*$")
+_CAPTION_RE = re.compile(r"^\s*(?:表|図|表格|图|표|그림|Table|Figure|Fig\.)\s*\d", re.IGNORECASE)
+_HEADING_RE = re.compile(r"^\s*(?:\d+(?:\.\d+)*[.\s\u3000]|[A-Z][.\s\u3000])\s*\S{1,30}$")
+
+
+def _plan_reading_order(
+    slots: list[_PdfTextSlot], page_widths: list[float], body_size: float | None = None
+) -> list[list[int]]:
+    """Order slots column by column and join sentences broken by a column or page change.
+
+    Each returned group lists the slots translated together as one piece of text.
+    """
+
+    def _column(i: int) -> int:
+        rect, width = slots[i].redact_rect, page_widths[slots[i].page_index]
+        return 1 if rect.x0 >= width * 0.47 and rect.width < width * 0.55 else 0
+
+    order = sorted(
+        range(len(slots)),
+        key=lambda i: (slots[i].page_index, _column(i), slots[i].redact_rect.y0),
+    )
+    # Titles and author lines spanning both columns come before the columns under them
+    for page in {s.page_index for s in slots}:
+        ids = [i for i in order if slots[i].page_index == page]
+        spanning = [
+            i for i in ids
+            if slots[i].redact_rect.x0 < page_widths[page] * 0.45
+            and slots[i].redact_rect.x1 > page_widths[page] * 0.55
+        ]
+        if spanning and any(_column(i) for i in ids):
+            top = min(slots[i].redact_rect.y0 for i in spanning)
+            bottom = max(
+                (slots[i].redact_rect.y1 for i in spanning
+                 if slots[i].redact_rect.y0 < top + 0.35 * page_widths[page]),
+                default=top,
+            )
+            header = [i for i in ids if slots[i].redact_rect.y0 < bottom]
+            start = order.index(ids[0])
+            header.sort(key=lambda i: (slots[i].redact_rect.y0, slots[i].redact_rect.x0))
+            order[start : start + len(ids)] = header + [i for i in ids if i not in header]
+
+    if body_size is None:
+        sizes: dict[float, int] = {}
+        for slot in slots:
+            key = round(slot.font_size * 2) / 2
+            sizes[key] = sizes.get(key, 0) + len(slot.text)
+        body_size = max(sizes, key=lambda k: sizes[k], default=0.0)
+    in_references = dict(zip(order, reference_flags([slots[i].text for i in order])))
+
+    def _is_body(i: int) -> bool:
+        slot = slots[i]
+        return (
+            abs(slot.font_size - body_size) <= 0.6
+            and not in_references[i]
+            and not slot.in_table
+            and not _CAPTION_RE.match(slot.text)
+        )
+
+    def _is_wide(i: int) -> bool:
+        return slots[i].redact_rect.width >= page_widths[slots[i].page_index] * 0.28
+
+    # Last body paragraph and first body paragraph of every column, in reading order
+    columns: list[list[int]] = []
+    previous_key: tuple[int, int] | None = None
+    for i in order:
+        key = (slots[i].page_index, _column(i))
+        if key != previous_key:
+            columns.append([])
+            previous_key = key
+        if _is_body(i):
+            columns[-1].append(i)
+    follower: dict[int, int] = {}
+    filled = [c for c in columns if c]
+    for current, following in zip(filled, filled[1:]):
+        tail = next((i for i in reversed(current) if _is_wide(i)), None)
+        # A short piece may be the end of the sentence; otherwise it is a label beside the text
+        head = next(
+            (i for i in following if _is_wide(i) or _SENTENCE_END_RE.search(slots[i].text)),
+            following[0],
+        )
+        if (
+            tail is None
+            or len(slots[tail].text) < 40
+            or _SENTENCE_END_RE.search(slots[tail].text)
+            or slots[head].is_bold != slots[tail].is_bold
+            or _HEADING_RE.match(slots[head].text)
+            or _BULLET_START_RE.match(slots[head].text)
+            or len(slots[head].text) < 6
+        ):
+            continue
+        follower[tail] = head
+
+    groups: list[list[int]] = []
+    joined = set(follower.values())
+    for i in order:
+        if i in joined:
+            continue
+        group = [i]
+        while group[-1] in follower:
+            group.append(follower[group[-1]])
+        groups.append(group)
+    return groups
+
+
+def _split_by_lengths(text: str, lengths: list[int]) -> list[str]:
+    """Share one translated text between its boxes in proportion to the source lengths."""
+    parts: list[str] = []
+    rest = text.strip()
+    for k in range(len(lengths) - 1):
+        target = round(len(rest) * lengths[k] / max(1, sum(lengths[k:])))
+        cuts = [m.start() for m in re.finditer(r"\s", rest)]
+        cut = min(cuts, key=lambda c: abs(c - target), default=target)
+        parts.append(rest[:cut].strip())
+        rest = rest[cut:].strip()
+    return [*parts, rest]
+
+
+_CMAP_RANGE_RE = re.compile(r"^<([0-9a-f]{4})>\s*<([0-9a-f]{4})>\s*<([0-9a-f]{4})>\s*$", re.I | re.M)
+_CMAP_CHAR_RE = re.compile(r"^<([0-9a-f]{4})>\s*<((?:[0-9a-f]{4})+)>\s*$", re.I | re.M)
+# Fonts such as Arial draw these pairs with one glyph, and MuPDF records the rarer character
+_SHARED_GLYPHS = {"\u00a0": " ", "\u00ad": "-"}
+
+
+def _compact_character_maps(doc: Any) -> None:
+    """Rewrite each font's glyph-to-text map to hold only the characters used in `doc`.
+
+    MuPDF writes an entry for every glyph of the full font. Microsoft Word cannot read that
+    map when it opens the PDF and shows raw glyph numbers (`Takuto` becomes `7DNXWR`).
+    """
+    used = {
+        _SHARED_GLYPHS.get(ch, ch) for page in doc for ch in page.get_text() if ch not in "\r\n"
+    }
+    for xref in range(1, doc.xref_length()):
+        kind, value = doc.xref_get_key(xref, "ToUnicode")
+        if kind != "xref" or doc.xref_get_key(xref, "Subtype")[1] != "/Type0":
+            continue
+        cmap_xref = int(value.split()[0])
+        source = doc.xref_stream(cmap_xref).decode("latin-1")
+        source = source.partition("endcodespacerange")[2]
+        glyphs: dict[int, str] = {}
+        for first, last, start in _CMAP_RANGE_RE.findall(source):
+            for offset in range(int(last, 16) - int(first, 16) + 1):
+                glyphs[int(first, 16) + offset] = chr(int(start, 16) + offset)
+        for glyph, text in _CMAP_CHAR_RE.findall(source):
+            glyphs[int(glyph, 16)] = bytes.fromhex(text).decode("utf-16-be", "replace")
+
+        entries: list[str] = []
+        for glyph, text in sorted(glyphs.items()):
+            text = _SHARED_GLYPHS.get(text, text)
+            # Ligature glyphs (`fi`) are read back as their separate letters
+            if set(text) <= used or set(unicodedata.normalize("NFKC", text)) <= used:
+                encoded = text.encode("utf-16-be", "surrogatepass").hex().upper()
+                entries.append(f"<{glyph:04X}> <{encoded}>")
+        if not entries:
+            continue
+        blocks = [entries[k : k + 100] for k in range(0, len(entries), 100)]
+        body = "\n".join(
+            f"{len(block)} beginbfchar\n" + "\n".join(block) + "\nendbfchar" for block in blocks
+        )
+        doc.update_stream(
+            cmap_xref,
+            (
+                "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n"
+                "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n"
+                "/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n"
+                "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+                f"{body}\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend"
+            ).encode("ascii"),
+        )
+
+
+@dataclass(slots=True)
+class _TextLayer:
+    """What a quick look at the embedded text of the whole file tells, before any page is analysed."""
+
+    paragraphs: list[str]
+    lines: list[str]
+    body_size: float
+    has_scans: bool
+
+
+async def _read_text_layer(doc: Any) -> _TextLayer:
+    paragraphs: list[str] = []
+    lines: list[str] = []
+    sizes: dict[float, int] = {}
+    has_scans = False
+    for page in doc:
+        page_has_text = False
+        for block in page.get_text("dict").get("blocks") or []:
+            wrapped: list[str] = []
+            bottom = 0.0
+            for line in block.get("lines") or []:
+                spans = line.get("spans") or []
+                text = "".join(sp.get("text") or "" for sp in spans).strip()
+                if not text:
+                    continue
+                page_has_text = True
+                lines.append(text)
+                # Text beside the previous line is another table cell: figures of neighbouring
+                # cells must not be read together as a phone number
+                _, y0, _, y1 = line["bbox"]
+                if wrapped and (y0 + y1) / 2 < bottom:
+                    paragraphs.append(_join_lines_smart(wrapped))
+                    wrapped = []
+                bottom = y1
+                if not is_translatable_segment(text):
+                    # An address or number on its own is never sent, but may end the text above it
+                    if wrapped:
+                        paragraphs.append(_join_lines_smart([*wrapped, text]))
+                    wrapped = []
+                    continue
+                wrapped.append(text)
+                for sp in spans:
+                    size = round(float(sp.get("size") or 0) * 2) / 2
+                    sizes[size] = sizes.get(size, 0) + len(sp.get("text") or "")
+            if wrapped:
+                paragraphs.append(_join_lines_smart(wrapped))
+        has_scans = has_scans or (not page_has_text and bool(page.get_images()))
+        await asyncio.sleep(0)  # let other requests through between pages
+    return _TextLayer(paragraphs, lines, max(sizes, key=lambda k: sizes[k], default=0.0), has_scans)
+
+
+async def _analyse_page(
+    page: Any, page_index: int, settings: PaddleLayoutSettings | None, source_lang: SourceLang
+) -> list[_PdfTextSlot]:
+    import pymupdf
+
+    layout_regions: list[PaddleLayoutRegion] = []
+    ocr_blocks: list[ScannedOcrBlock] = []
+    if settings is not None:
+        # PyMuPDF is not thread-safe: the page is drawn here, only the models run in a thread
+        pre_rendered = render_page_rgb_array(page, settings.render_dpi)
+        frame = SimpleNamespace(rect=pymupdf.Rect(page.rect))
+        layout_regions = await asyncio.to_thread(
+            detect_page_layout_sync, frame, settings, pre_rendered=pre_rendered
+        )
+        # Only trigger full PaddleOCR when page has zero embedded text spans (scanned PDF)
+        if settings.ocr_scanned_pdf and not (page.get_text("text") or "").strip():
+            ocr_blocks = await asyncio.to_thread(
+                extract_scanned_page_ocr_sync,
+                frame,
+                layout_regions,
+                settings,
+                source_lang=source_lang,
+                pre_rendered=pre_rendered,
+            )
+    return _extract_page_slots(
+        page, page_index, layout_regions=layout_regions, scanned_ocr_blocks=ocr_blocks
+    )
+
+
+def _page_meta(
+    page: Any, page_index: int, first_index: int, items: list[tuple[_PdfTextSlot, str, list[InlineMath]]]
+) -> PdfPageMeta:
+    frame = page.rect
+    pw, ph = max(1.0, float(frame.width)), max(1.0, float(frame.height))
+
+    def _norm(rect: Any) -> tuple[float, float, float, float]:
+        return (
+            round(max(0.0, (rect.x0 - frame.x0) / pw), 4),
+            round(max(0.0, (rect.y0 - frame.y0) / ph), 4),
+            round(min(1.0, rect.width / pw), 4),
+            round(min(1.0, rect.height / ph), 4),
+        )
+
+    return PdfPageMeta(
+        page_number=page_index + 1,
+        width=round(float(frame.width), 2),
+        height=round(float(frame.height), 2),
+        boxes=[
+            PdfSlotBox(
+                index=index,
+                page_number=page_index + 1,
+                orig_norm_rect=_norm(slot.redact_rect),
+                trans_norm_rect=_norm(slot.insert_rect),
+                source_text=restore(slot.text.strip(), slot.math, markup=False),
+                translated_text=restore(text.strip(), math, markup=False),
+            )
+            for index, (slot, text, math) in enumerate(items, start=first_index)
+        ],
+    )
+
+
+def _draw_translated_page(
+    page: Any,
+    all_items: list[tuple[_PdfTextSlot, str, list[InlineMath]]],
+    *,
+    target_lang: str,
+    archive: Any,
+) -> None:
+    """Replace the text of one page by its translation."""
+    import pymupdf
+
+    # Text that did not change (references, names, code) keeps its original appearance
+    page_items = [item for item in all_items if item[1].strip() != item[0].text.strip()]
+    if not page_items:
+        return
+    # Text is laid out on a separate sheet whose fonts are subset before it is placed,
+    # otherwise every text box would embed its own full copy of the fonts.
+    sheet_doc = pymupdf.open() if page.rotation == 0 else None
+    sheet = (
+        sheet_doc.new_page(width=page.rect.width, height=page.rect.height)
+        if sheet_doc is not None
+        else page
+    )
+    has_digital_redactions = False
+    for slot, _, _ in page_items:
+        if slot.bg_fill_rgb is None:
+            page.add_redact_annot(slot.redact_rect, fill=False)
+            has_digital_redactions = True
+    if has_digital_redactions:
+        page.apply_redactions(
+            images=pymupdf.PDF_REDACT_IMAGE_NONE,
+            graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+        )
+        # Fraction bars and root tops of formulas that are drawn again with the text
+        bars = [
+            bar for bar in _short_rules(page)
+            if any(
+                slot.math
+                and slot.redact_rect.x0 - 1.0 <= bar.x0
+                and bar.x1 <= slot.redact_rect.x1 + 1.0
+                and slot.redact_rect.y0 + 2.0 < bar.y0 < slot.redact_rect.y1 - 0.5
+                for slot, _, _ in page_items
+            )
+        ]
+        for bar in bars:
+            page.add_redact_annot(bar + (-1.5, -2.5, 1.5, 2.5), fill=False)
+        if bars:
+            page.apply_redactions(
+                images=pymupdf.PDF_REDACT_IMAGE_NONE,
+                graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
+                text=pymupdf.PDF_REDACT_TEXT_NONE,
+            )
+    for slot, tr_text, math in page_items:
+        if slot.bg_fill_rgb is not None:
+            # Erase scanned raster text smoothly using sampled paper background color
+            page.draw_rect(
+                slot.redact_rect,
+                color=None,
+                fill=slot.bg_fill_rgb,
+                width=0,
+            )
+        _render_slot_onto_page(
+            sheet,
+            slot,
+            tr_text,
+            target_lang=target_lang,
+            archive=archive,
+            math=math,
+        )
+    if sheet_doc is not None:
+        sheet_doc.subset_fonts()
+        _compact_character_maps(sheet_doc)
+        with pymupdf.open(
+            stream=sheet_doc.tobytes(garbage=4, deflate=True), filetype="pdf"
+        ) as ready:
+            page.show_pdf_page(page.rect, ready, 0)
+        sheet_doc.close()
+
+
+def _single_page_pdf(doc: Any, page_index: int) -> bytes:
+    import pymupdf
+
+    with pymupdf.open() as single:
+        single.insert_pdf(doc, from_page=page_index, to_page=page_index)
+        return single.tobytes(garbage=1, deflate=True)
 
 
 async def translate_pdf_bytes(
@@ -1074,8 +1713,14 @@ async def translate_pdf_bytes(
     do_not_translate: list[str] | None = None,
     paddle_settings: PaddleLayoutSettings | None = None,
     progress_cb: ProgressCallback | None = None,
+    on_layout: Callable[[list[PdfPageMeta]], None] | None = None,
+    on_page: Callable[[PdfPageMeta, bytes], None] | None = None,
 ) -> tuple[bytes, str, BatchTranslationStats, list[PdfPageMeta]]:
-    """Translate a PDF file in-place preserving layout, tables, graphics, images, and typography."""
+    """Translate a PDF file in-place preserving layout, tables, graphics, images, and typography.
+
+    Pages are finished one by one: `on_layout` gets the empty pages at the start and `on_page` each
+    translated page, with a one-page PDF of it, while later pages are still being analysed.
+    """
     import pymupdf
 
     try:
@@ -1091,142 +1736,143 @@ async def translate_pdf_bytes(
             "File PDF đang được đặt mật khẩu bảo vệ. Vui lòng gỡ mật khẩu trước khi dịch."
         )
 
-    use_paddle = paddle_settings is not None and paddle_settings.enabled
+    # Pages are read from an untouched copy while finished ones are redrawn in `doc`
+    source = pymupdf.open(stream=file_bytes, filetype="pdf")
+    settings = paddle_settings if paddle_settings is not None and paddle_settings.enabled else None
+    page_total = len(doc)
+    one_at_a_time = asyncio.Lock()
 
+    async def _analyse(page_index: int) -> list[_PdfTextSlot]:
+        async with one_at_a_time:
+            return await _analyse_page(source[page_index], page_index, settings, source_lang)
+
+    analyses: list[asyncio.Task[list[_PdfTextSlot]]] = []
     try:
+        if on_layout is not None:
+            on_layout([_page_meta(page, i, 1, []) for i, page in enumerate(doc)])
+        layer = await _read_text_layer(source)
+        analyses = [asyncio.create_task(_analyse(i)) for i in range(page_total)]
+        paragraphs, lines = layer.paragraphs, layer.lines
+        if layer.has_scans and settings is not None and settings.ocr_scanned_pdf:
+            # The privacy check needs the text of every page, which scans only have after OCR
+            read = [slot.text for page_slots in await asyncio.gather(*analyses) for slot in page_slots]
+            paragraphs = [*paragraphs, *read]
+            lines = [*lines, *(line for text in read for line in text.split("\n"))]
+
+        tone = resolve_document_tone(tone, target_lang, lines)
+        academic = is_academic(tone, target_lang)
+        page_widths = [float(page.rect.width) for page in doc]
+        context = DocumentContext(text="\n\n".join(paragraphs))
+        options: dict[str, Any] = {
+            "source_lang": source_lang,
+            "target_lang": target_lang,
+            "mode": mode,
+            "internal_model": internal_model,
+            "tone": tone,
+            "glossary": glossary,
+            "do_not_translate": do_not_translate,
+        }
+        archive = _build_font_archive()
+        stats: BatchTranslationStats | None = None
+        page_metas: list[PdfPageMeta] = []
         all_slots: list[_PdfTextSlot] = []
-        for p_idx in range(len(doc)):
-            page = doc[p_idx]
-            layout_regions: list[PaddleLayoutRegion] = []
-            ocr_blocks: list[ScannedOcrBlock] = []
+        page_starts: list[int] = []
+        planned: set[int] = set()
+        translated: dict[int, tuple[str, list[InlineMath]]] = {}
+        done_before = 0
 
-            if use_paddle and paddle_settings is not None:
-                pre_rendered = await asyncio.to_thread(
-                    render_page_rgb_array, page, paddle_settings.render_dpi
-                )
-                layout_regions = await asyncio.to_thread(
-                    detect_page_layout_sync,
-                    page,
-                    paddle_settings,
-                    pre_rendered=pre_rendered,
-                )
-                # Only trigger full PaddleOCR when page has zero embedded text spans (scanned PDF)
-                if paddle_settings.ocr_scanned_pdf and not (page.get_text("text") or "").strip():
-                    ocr_blocks = await asyncio.to_thread(
-                        extract_scanned_page_ocr_sync,
-                        page,
-                        layout_regions,
-                        paddle_settings,
-                        source_lang=source_lang,
-                        pre_rendered=pre_rendered,
-                    )
+        async def _progress(done: int, total: int, stage: str) -> None:
+            if progress_cb is not None:
+                result = progress_cb(done_before + done, done_before + total, stage)
+                if asyncio.iscoroutine(result):
+                    await result
 
-            all_slots.extend(
-                _extract_page_slots(
-                    page,
-                    p_idx,
-                    layout_regions=layout_regions,
-                    scanned_ocr_blocks=ocr_blocks,
-                )
+        for p_idx in range(page_total):
+            # The last sentence of a paper's page may go on at the top of the next one
+            last_needed = min(page_total - 1, p_idx + 1) if academic else p_idx
+            while len(page_starts) <= last_needed:
+                page_slots = await analyses[len(page_starts)]
+                page_starts.append(len(all_slots))
+                all_slots.extend(page_slots)
+
+            order = (
+                _plan_reading_order(all_slots, page_widths, layer.body_size or None)
+                if academic
+                else [[i] for i in range(page_starts[p_idx], len(all_slots))]
             )
+            groups: list[list[int]] = []
+            for planned_group in order:
+                group = [i for i in planned_group if i not in planned]
+                if group and all_slots[group[0]].page_index <= p_idx:
+                    groups.append(group)
+                    planned.update(group)
+
+            if groups:
+                source_segments: list[str] = []
+                group_math: list[list[InlineMath]] = []
+                for group in groups:
+                    texts: list[str] = []
+                    math: list[InlineMath] = []
+                    for i in group:
+                        texts.append(shift_tokens(all_slots[i].text, len(math)))
+                        math = math + all_slots[i].math
+                    source_segments.append(_join_lines_smart(texts) if len(texts) > 1 else texts[0])
+                    group_math.append(math)
+                translated_groups, part = await batch_translator.translate_segments(
+                    source_segments,
+                    is_confidential=is_confidential,
+                    progress_cb=_progress,
+                    context=context,
+                    **options,
+                )
+                # A model that dropped a formula token gets the sentence with the formula written out
+                broken = [
+                    g for g, (src, out) in enumerate(zip(source_segments, translated_groups))
+                    if not same_tokens(src, out)
+                ]
+                if broken:
+                    retried, _ = await batch_translator.translate_segments(
+                        [restore(source_segments[g], group_math[g], markup=False) for g in broken],
+                        # The rest of the document may be private even if these sentences are not
+                        is_confidential=is_confidential or part.privacy_level == "private",
+                        **options,
+                    )
+                    for g, text in zip(broken, retried):
+                        translated_groups[g] = text
+                if part is not None:
+                    done_before += part.unique_segments
+                    stats = merge_stats(stats, part)
+
+                for group, group_text, math in zip(groups, translated_groups, group_math):
+                    pieces = (
+                        _split_by_lengths(group_text, [len(all_slots[i].text) for i in group])
+                        if len(group) > 1
+                        else [group_text]
+                    )
+                    for i, piece in zip(group, pieces):
+                        translated[i] = (piece, math)
+
+            start = page_starts[p_idx]
+            end = page_starts[p_idx + 1] if p_idx + 1 < len(page_starts) else len(all_slots)
+            items = [(all_slots[i], *translated[i]) for i in range(start, end)]
+            _draw_translated_page(doc[p_idx], items, target_lang=target_lang, archive=archive)
+            meta = _page_meta(doc[p_idx], p_idx, start + 1, items)
+            page_metas.append(meta)
+            if on_page is not None:
+                on_page(meta, _single_page_pdf(doc, p_idx))
+                await asyncio.sleep(0)
 
         if not all_slots:
             raise DocumentFormatError(
                 "Không tìm thấy văn bản nào trong file PDF này (trang trắng hoặc ảnh mờ không thể nhận diện chữ)."
             )
-
-        source_segments = [s.text for s in all_slots]
-        translated_segments, stats = await batch_translator.translate_segments(
-            source_segments,
-            source_lang=source_lang,
-            target_lang=target_lang,
-            mode=mode,
-            internal_model=internal_model,
-            tone=tone,
-            is_confidential=is_confidential,
-            glossary=glossary,
-            do_not_translate=do_not_translate,
-            progress_cb=progress_cb,
-        )
-
-        boxes_by_page: dict[int, list[PdfSlotBox]] = {}
-        slots_by_page: dict[int, list[tuple[_PdfTextSlot, str]]] = {}
-
-        for seg_idx, (slot, tr_text) in enumerate(
-            zip(all_slots, translated_segments), start=1
-        ):
-            slots_by_page.setdefault(slot.page_index, []).append((slot, tr_text))
-            p_rect = doc[slot.page_index].rect
-            pw = max(1.0, float(p_rect.width))
-            ph = max(1.0, float(p_rect.height))
-            rr = slot.redact_rect
-            ir = slot.insert_rect
-            boxes_by_page.setdefault(slot.page_index, []).append(
-                PdfSlotBox(
-                    index=seg_idx,
-                    page_number=slot.page_index + 1,
-                    orig_norm_rect=(
-                        round(max(0.0, (rr.x0 - p_rect.x0) / pw), 4),
-                        round(max(0.0, (rr.y0 - p_rect.y0) / ph), 4),
-                        round(min(1.0, rr.width / pw), 4),
-                        round(min(1.0, rr.height / ph), 4),
-                    ),
-                    trans_norm_rect=(
-                        round(max(0.0, (ir.x0 - p_rect.x0) / pw), 4),
-                        round(max(0.0, (ir.y0 - p_rect.y0) / ph), 4),
-                        round(min(1.0, ir.width / pw), 4),
-                        round(min(1.0, ir.height / ph), 4),
-                    ),
-                    source_text=slot.text.strip(),
-                    translated_text=tr_text.strip(),
-                )
-            )
-
-        page_metas: list[PdfPageMeta] = []
-        for p_idx in range(len(doc)):
-            pr = doc[p_idx].rect
-            page_metas.append(
-                PdfPageMeta(
-                    page_number=p_idx + 1,
-                    width=round(float(pr.width), 2),
-                    height=round(float(pr.height), 2),
-                    boxes=boxes_by_page.get(p_idx, []),
-                )
-            )
-
-        archive = _build_font_archive()
-        for p_idx, page_items in slots_by_page.items():
-            page = doc[p_idx]
-            has_digital_redactions = False
-            for slot, _ in page_items:
-                if slot.bg_fill_rgb is None:
-                    page.add_redact_annot(slot.redact_rect, fill=False)
-                    has_digital_redactions = True
-            if has_digital_redactions:
-                page.apply_redactions(
-                    images=pymupdf.PDF_REDACT_IMAGE_NONE,
-                    graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
-                )
-            for slot, tr_text in page_items:
-                if slot.bg_fill_rgb is not None:
-                    # Erase scanned raster text smoothly using sampled paper background color
-                    page.draw_rect(
-                        slot.redact_rect,
-                        color=None,
-                        fill=slot.bg_fill_rgb,
-                        width=0,
-                    )
-                _render_slot_onto_page(
-                    page,
-                    slot,
-                    tr_text,
-                    target_lang=target_lang,
-                    archive=archive,
-                )
-
         out_bytes = doc.tobytes(garbage=3, deflate=True)
         return out_bytes, ".pdf", stats, page_metas
     finally:
+        for task in analyses:
+            task.cancel()
+        await asyncio.gather(*analyses, return_exceptions=True)
+        source.close()
         doc.close()
 
 

@@ -13,6 +13,7 @@ Preserves:
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import html
 import io
@@ -21,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -28,15 +30,19 @@ from typing import Any
 from app.documents.batch_translator import (
     BatchSegmentTranslator,
     BatchTranslationStats,
+    DocumentContext,
     ProgressCallback,
     is_translatable_segment,
+    merge_stats,
 )
 from app.models.schemas import SourceLang, TargetLang, TranslationMode
+from app.pipeline.academic import resolve_document_tone
 
 _OLE_DOC_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 _ZIP_MAGIC = b"PK\x03\x04"
 _RUN_TAG_TOKEN_RE = re.compile(r"<r(\d+)>([\s\S]*?)</r\1>")
 _ANY_RUN_TAG_RE = re.compile(r"</?r\d+>")
+_CJK_RE = re.compile(r"[\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]")
 
 
 class DocumentFormatError(ValueError):
@@ -660,6 +666,23 @@ def _build_docx_visual_and_items(
     return layout, items
 
 
+def _page_sized_parts(
+    slices: list[tuple[int, int]], segments: list[str], *, page_chars: int = 2000
+) -> list[tuple[int, int]]:
+    """Cut the paragraphs into `(first, last)` runs holding about one page of text."""
+    parts: list[tuple[int, int]] = []
+    first, size = 0, 0
+    for index, (start, end) in enumerate(slices):
+        # A CJK character carries roughly as much as two Latin letters
+        size += sum(len(s) + len(_CJK_RE.findall(s)) for s in segments[start:end])
+        if size >= page_chars:
+            parts.append((first, index))
+            first, size = index + 1, 0
+    if first < len(slices):
+        parts.append((first, len(slices) - 1))
+    return parts
+
+
 async def translate_docx_bytes(
     file_bytes: bytes,
     *,
@@ -674,8 +697,14 @@ async def translate_docx_bytes(
     glossary: dict[str, str] | None = None,
     do_not_translate: list[str] | None = None,
     progress_cb: ProgressCallback | None = None,
+    on_layout: Callable[[list[dict[str, Any]]], None] | None = None,
+    on_segments: Callable[[list[dict[str, Any]]], None] | None = None,
 ) -> tuple[bytes, str, BatchTranslationStats, list[dict[str, Any]], list[dict[str, Any]]]:
-    """Translate a `.docx` or `.doc` file preserving full structure and return preview + comparison data."""
+    """Translate a `.docx` or `.doc` file preserving full structure and return preview + comparison data.
+
+    Word files have no fixed pages, so the text goes through in parts of about one page:
+    `on_layout` gets the untranslated preview first, `on_segments` each translated part.
+    """
     from docx import Document
 
     lower_name = filename.lower()
@@ -694,11 +723,13 @@ async def translate_docx_bytes(
 
     paragraphs = _collect_all_paragraphs(doc)
     slots: list[_ParagraphSlot] = []
+    slot_paragraphs: list[Any] = []
     slot_id_by_p_el: dict[Any, int] = {}
     for p in paragraphs:
         slot = _extract_paragraph_slot(p)
         if slot is not None:
             slots.append(slot)
+            slot_paragraphs.append(p)
             slot_id_by_p_el[p._p] = len(slots)
 
     if not slots:
@@ -718,26 +749,9 @@ async def translate_docx_bytes(
             source_segments.append(s.serialized_text)
         slot_segment_slices.append((start_i, len(source_segments)))
 
-    translated_segments, stats = await batch_translator.translate_segments(
-        source_segments,
-        source_lang=source_lang,
-        target_lang=target_lang,
-        mode=mode,
-        internal_model=internal_model,
-        tone=tone,
-        is_confidential=is_confidential,
-        glossary=glossary,
-        do_not_translate=do_not_translate,
-        progress_cb=progress_cb,
+    tone = resolve_document_tone(
+        tone, target_lang, [_ANY_RUN_TAG_RE.sub("", s) for s in source_segments]
     )
-
-    for slot, (s_start, s_end) in zip(slots, slot_segment_slices):
-        if slot.tab_parts is not None:
-            rejoined = "\t".join(translated_segments[s_start:s_end])
-            _apply_translated_slot(slot, rejoined)
-        else:
-            _apply_translated_slot(slot, translated_segments[s_start])
-
     # Map sequential walkthrough order in `_build_docx_visual_and_items` to 1-indexed segment IDs
     from docx.table import Table
 
@@ -772,6 +786,56 @@ async def translate_docx_bytes(
         for order_idx, p_el in enumerate(walk_order_els)
         if p_el in slot_id_by_p_el
     }
+    if on_layout is not None:
+        on_layout(_build_docx_visual_and_items(orig_doc, doc, slot_index_by_p_order)[0])
+
+    plain_segments = [_ANY_RUN_TAG_RE.sub("", s) for s in source_segments]
+    context = DocumentContext(text="\n".join(s for s in plain_segments if s.strip()))
+    stats: BatchTranslationStats | None = None
+    done_before = 0
+
+    async def _progress(done: int, total: int, stage: str) -> None:
+        if progress_cb is not None:
+            # Segments of the later parts are not deduplicated yet, so the total is an upper bound
+            later = len(source_segments) - part_end
+            result = progress_cb(done_before + done, done_before + total + later, stage)
+            if asyncio.iscoroutine(result):
+                await result
+
+    for first, last in _page_sized_parts(slot_segment_slices, plain_segments):
+        part_start, part_end = slot_segment_slices[first][0], slot_segment_slices[last][1]
+        translated_segments, part = await batch_translator.translate_segments(
+            source_segments[part_start:part_end],
+            source_lang=source_lang,
+            target_lang=target_lang,
+            mode=mode,
+            internal_model=internal_model,
+            tone=tone,
+            is_confidential=is_confidential,
+            glossary=glossary,
+            do_not_translate=do_not_translate,
+            progress_cb=_progress,
+            context=context,
+        )
+        done_before += part.unique_segments
+        stats = merge_stats(stats, part)
+
+        for index in range(first, last + 1):
+            s_start, s_end = (edge - part_start for edge in slot_segment_slices[index])
+            if slots[index].tab_parts is not None:
+                rejoined = "\t".join(translated_segments[s_start:s_end])
+                _apply_translated_slot(slots[index], rejoined)
+            else:
+                _apply_translated_slot(slots[index], translated_segments[s_start])
+        if on_segments is not None:
+            on_segments(
+                [
+                    {"index": n + 1, "html": _paragraph_to_safe_html(slot_paragraphs[n])}
+                    for n in range(first, last + 1)
+                ]
+            )
+            await asyncio.sleep(0)
+
     docx_layout, comparison_items = _build_docx_visual_and_items(
         orig_doc, doc, slot_index_by_p_order
     )
