@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import AsyncIterator
 from typing import Any, Literal
 from urllib.parse import quote
 
@@ -13,7 +14,11 @@ from fastapi.responses import Response, StreamingResponse
 from app.core.config import Settings
 from app.core.observability import MetricsCollector
 from app.documents.docx_translator import DocumentFormatError
-from app.documents.service import DocumentTranslationJob, DocumentTranslationService
+from app.documents.service import (
+    MIME_BY_EXT,
+    DocumentTranslationJob,
+    DocumentTranslationService,
+)
 from app.models.schemas import (
     DocumentJobResponse,
     HealthResponse,
@@ -95,6 +100,10 @@ def _job_to_response(job: DocumentTranslationJob) -> DocumentJobResponse:
         provider_used=job.provider_used,
         model_used=job.model_used,
         fallback_triggered=job.fallback_triggered,
+        academic=job.academic,
+        doc_type=job.doc_type,
+        page_count=job.page_count,
+        pages_done=job.pages_done,
         latency_ms=job.latency_ms,
         error=job.error,
     )
@@ -250,11 +259,51 @@ async def get_document_translation_status(
 
 
 @router.get(
+    "/v1/translate/document/{job_id}/events",
+    tags=["document-translation"],
+)
+async def stream_document_translation(
+    job_id: str,
+    request: Request,
+    doc_service: DocumentTranslationService = Depends(get_document_service),
+) -> StreamingResponse:
+    """Server-Sent Events of a job: `layout`, then `page` (PDF) or `segments` (Word), and `status`."""
+    job = doc_service.get_job(job_id)
+    if job is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Không tìm thấy tiến trình dịch tài liệu (hoặc đã hết hạn).",
+        )
+    # Browsers send the last event they received when they reconnect
+    last_id = request.headers.get("last-event-id", "")
+    after = int(last_id) if last_id.isascii() and last_id.isdigit() else 0
+
+    async def _events() -> AsyncIterator[str]:
+        async for number, name, data in doc_service.watch_job(job, after=after):
+            if name == "ping":
+                yield ": ping\n\n"
+                continue
+            body = (
+                _job_to_response(job).model_dump_json()
+                if data is None
+                else json.dumps(data, ensure_ascii=False)
+            )
+            yield f"id: {number}\nevent: {name}\ndata: {body}\n\n"
+
+    return StreamingResponse(
+        _events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "private, no-store", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.get(
     "/v1/translate/document/{job_id}/download",
     tags=["document-translation"],
 )
 async def download_translated_document(
     job_id: str,
+    format: Literal["original", "word"] = Query(default="original"),
     doc_service: DocumentTranslationService = Depends(get_document_service),
 ) -> Response:
     job = doc_service.get_job(job_id)
@@ -267,6 +316,21 @@ async def download_translated_document(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Tài liệu chưa dịch xong.",
+        )
+    if format == "word":
+        try:
+            content, filename = await doc_service.build_job_word_copy(job)
+        except DocumentFormatError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+            ) from exc
+        return Response(
+            content=content,
+            media_type=MIME_BY_EXT[".docx"],
+            headers={
+                "Content-Disposition": _content_disposition_attachment(filename),
+                "Cache-Control": "private, no-store",
+            },
         )
     return Response(
         content=job.result_bytes,
