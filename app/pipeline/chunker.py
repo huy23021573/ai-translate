@@ -42,6 +42,11 @@ class TextChunk:
     text: str
     previous_context: str | None = None
     is_code_only: bool = False
+    # Whitespace between the previous chunk and this one in the source text
+    separator: str = ""
+    lang: str = ""
+    is_passthrough: bool = False
+    is_reference: bool = False
 
 
 def mask_protected_tokens(text: str) -> MaskedDocument:
@@ -185,6 +190,28 @@ def _split_by_sentences(text: str, max_chars: int) -> list[str]:
     return chunks
 
 
+def _is_single_fence(text: str) -> bool:
+    return text.startswith("```") and text.endswith("```") and text.count("```") == 2
+
+
+def _restore_source_spans(source: str, pieces: list[str]) -> list[tuple[str, str]]:
+    """Map pieces back to `(separator, exact source text)` so line breaks are never altered."""
+    spans: list[tuple[str, str]] = []
+    pos = 0
+    for piece in pieces:
+        remaining = sum(1 for ch in piece if not ch.isspace())
+        gap_start = pos
+        while pos < len(source) and source[pos].isspace():
+            pos += 1
+        start = pos
+        while pos < len(source) and remaining:
+            if not source[pos].isspace():
+                remaining -= 1
+            pos += 1
+        spans.append((source[gap_start:start], source[start:pos]))
+    return spans
+
+
 def smart_chunk_text(
     text: str,
     *,
@@ -197,7 +224,7 @@ def smart_chunk_text(
         return []
 
     if len(stripped) <= max_chars:
-        is_code = stripped.startswith("```") and stripped.endswith("```")
+        is_code = _is_single_fence(stripped)
         return [TextChunk(index=0, text=stripped, previous_context=None, is_code_only=is_code)]
 
     blocks = _split_into_atomic_blocks(stripped)
@@ -232,8 +259,8 @@ def smart_chunk_text(
 
     chunks: list[TextChunk] = []
     prev_prose = ""
-    for idx, content in enumerate(raw_chunks):
-        is_code_only = content.startswith("```") and content.endswith("```")
+    for idx, (separator, content) in enumerate(_restore_source_spans(stripped, raw_chunks)):
+        is_code_only = _is_single_fence(content)
         prev_context = (
             extract_tail_sentences(prev_prose, context_sentences)
             if (idx > 0 and prev_prose and not is_code_only)
@@ -245,6 +272,7 @@ def smart_chunk_text(
                 text=content,
                 previous_context=prev_context or None,
                 is_code_only=is_code_only,
+                separator=separator,
             )
         )
         if not is_code_only:

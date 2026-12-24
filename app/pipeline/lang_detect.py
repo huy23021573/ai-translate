@@ -53,6 +53,8 @@ def _strip_code_and_urls(text: str) -> str:
     cleaned = re.sub(r"```.*?```", " ", text, flags=re.DOTALL)
     cleaned = re.sub(r"`[^`]+`", " ", cleaned)
     cleaned = re.sub(r"https?://\S+", " ", cleaned)
+    cleaned = re.sub(r"\{\{[^{}]+\}\}|\$\{[^{}]+\}", " ", cleaned)
+    cleaned = re.sub(r"</?[a-zA-Z][^<>]*>", " ", cleaned)
     return cleaned
 
 
@@ -94,22 +96,91 @@ def detect_actual_language(text: str, *, chinese_default: DetectedLang = "zh-CN"
     han_count = len(_CJK_HAN_RE.findall(sample))
     latin_count = sum(1 for ch in sample if ch.isalpha() and ord(ch) < 0x2000)
 
-    if hangul_count > 0 and hangul_count >= kana_count:
-        if hangul_count >= 2 or hangul_count * 4 >= max(1, latin_count):
+    # One CJK character carries roughly as much text as three Latin letters, so the
+    # main language wins instead of any stray CJK word inside a Latin-script text.
+    cjk_count = hangul_count + kana_count + han_count
+    if cjk_count > 0 and cjk_count * 3 >= latin_count:
+        if hangul_count >= kana_count + han_count:
             return "ko"
-
-    if kana_count > 0:
-        if kana_count >= 1 and (kana_count + han_count) * 3 >= max(1, latin_count):
+        # Chinese text may quote a little kana; real Japanese always has plenty of it.
+        if kana_count * 10 >= kana_count + han_count:
             return "ja"
-
-    if han_count > 0:
-        if han_count >= 2 or han_count * 3 >= max(1, latin_count):
+        if han_count > 0:
             return detect_chinese_variant(sample, default=chinese_default)
 
     if _looks_vietnamese(sample):
         return "vi"
 
     return "en"
+
+
+# Characters in `_SIMPLIFIED_CHARS` that are also ordinary Japanese kanji
+_JA_SHARED_CHARS = frozenset("国学会点来体号写与断当")
+_EN_COMMON_WORDS_RE = re.compile(
+    r"(?i)\b(?:the|is|are|was|were|be|to|of|and|for|with|this|that|please|you|your|we|our|"
+    r"it|in|on|at|by|from|not|can|will|should|have|has|hello|thank|thanks)\b"
+)
+
+
+def is_language_neutral(text: str) -> bool:
+    """True for text that gives no language evidence (numbers, code, a lone Latin word)."""
+    sample = _strip_code_and_urls(text)
+    if not any(ch.isalpha() for ch in sample):
+        return True
+    if (
+        _HANGUL_RE.search(sample)
+        or _JA_KANA_RE.search(sample)
+        or _CJK_HAN_RE.search(sample)
+        or _looks_vietnamese(sample)
+    ):
+        return False
+    return len(re.findall(r"[^\W\d_]+", sample)) <= 1
+
+
+def resolve_segment_language(text: str, dominant: DetectedLang) -> DetectedLang:
+    """Detect one segment's language, using the surrounding text's language for unclear cases."""
+    sample = _strip_code_and_urls(text)
+    if not any(ch.isalpha() for ch in sample):
+        return dominant
+    actual = detect_actual_language(
+        text, chinese_default=dominant if dominant in {"zh-CN", "zh-TW"} else "zh-CN"
+    )
+    if dominant == "ja" and actual in {"zh-CN", "zh-TW"}:
+        # Kanji-only headings such as `部署` or `国会` are Japanese inside a Japanese text.
+        if any(ch in _SIMPLIFIED_CHARS - _TRADITIONAL_CHARS - _JA_SHARED_CHARS for ch in sample):
+            return "zh-CN"
+        if actual == "zh-TW" and len(_CJK_HAN_RE.findall(sample)) >= 10:
+            return "zh-TW"
+        return "ja"
+    if dominant == "vi" and actual == "en" and not _EN_COMMON_WORDS_RE.search(sample):
+        return "vi"  # names or Vietnamese typed without diacritics
+    return actual
+
+
+def is_already_in_target(text: str, target_lang: str) -> bool:
+    """True only when `text` is clearly written in `target_lang`, so it can be kept verbatim."""
+    sample = _strip_code_and_urls(text)
+    has_cjk = bool(
+        _HANGUL_RE.search(sample) or _JA_KANA_RE.search(sample) or _CJK_HAN_RE.search(sample)
+    )
+    if target_lang == "vi":
+        # Accents such as `ô` or `ê` also occur in French, so require stronger evidence.
+        strong = re.search(r"[ăđơưĂĐƠƯ\u1EA0-\u1EF9]", sample)
+        return not has_cjk and bool(strong or len(_VI_COMMON_WORDS_RE.findall(sample)) >= 2)
+    if target_lang == "en":
+        return False  # `en` is only the default guess for Latin text
+    return detect_actual_language(sample) == target_lang and not _looks_vietnamese(sample)
+
+
+def resolve_source_language(
+    text: str, source_lang: str = "auto"
+) -> tuple[DetectedLang, DetectedLang, bool]:
+    """Return `(effective, actual, is_mismatch)`, treating an explicit choice as a hint only."""
+    if source_lang not in _SUPPORTED_LANGS:
+        actual = detect_actual_language(text)
+        return actual, actual, False
+    effective = resolve_segment_language(text, source_lang)  # type: ignore[arg-type]
+    return effective, effective, effective != source_lang
 
 
 def detect_language(text: str, source_lang: str = "auto") -> DetectedLang:
