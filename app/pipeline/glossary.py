@@ -129,3 +129,117 @@ def compute_glossary_version(terms: dict[str, str], do_not_translate: list[str])
         sort_keys=True,
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+
+
+_PROTECTED_SKIP_SPAN_RE = re.compile(
+    r"```[\s\S]*?```|`[^`\n]+`|https?://\S+",
+    re.MULTILINE,
+)
+# Common lowercase English words in default DNT (intended for git branch names like `main`)
+# that should NOT be blindly masked inside ordinary prose unless user explicitly requested them.
+_AMBIGUOUS_DEFAULT_DNT = {"main", "master"}
+
+
+def protect_terms_for_mt(
+    text: str,
+    *,
+    terms: dict[str, str] | None = None,
+    do_not_translate: list[str] | None = None,
+) -> tuple[str, dict[str, str]]:
+    """Mask glossary & DNT terms with neutral serial tokens (`ZXK00Q`) for dedicated MT models.
+
+    Dedicated translation models like `TranslateGemma` use a rigid prompt template without a
+    free-form dictionary slot; masking matched domain terms and restoring them post-translation
+    enforces 100% terminology accuracy without polluting the prompt.
+    """
+    if not text or (not terms and not do_not_translate):
+        return text, {}
+
+    # Collect `(source_term, replacement_target, is_dnt)` sorted longest-first
+    candidates: list[tuple[str, str, bool]] = []
+    seen_lower: set[str] = set()
+
+    for src, tgt in (terms or {}).items():
+        s_clean, t_clean = src.strip(), tgt.strip()
+        if s_clean and t_clean and s_clean.lower() not in seen_lower:
+            candidates.append((s_clean, t_clean, False))
+            seen_lower.add(s_clean.lower())
+
+    for dnt in do_not_translate or []:
+        d_clean = dnt.strip()
+        if not d_clean or d_clean.lower() in seen_lower:
+            continue
+        candidates.append((d_clean, d_clean, True))
+        seen_lower.add(d_clean.lower())
+
+    if not candidates:
+        return text, {}
+
+    candidates.sort(key=lambda item: len(item[0]), reverse=True)
+
+    # Split text into untouched spans (code blocks / inline code / URLs) vs normal text spans
+    segments: list[tuple[bool, str]] = []
+    last_end = 0
+    for m in _PROTECTED_SKIP_SPAN_RE.finditer(text):
+        if m.start() > last_end:
+            segments.append((False, text[last_end : m.start()]))
+        segments.append((True, m.group(0)))
+        last_end = m.end()
+    if last_end < len(text):
+        segments.append((False, text[last_end:]))
+
+    token_map: dict[str, str] = {}
+    counter = 0
+
+    def _mask_chunk(chunk: str) -> str:
+        nonlocal counter
+        out = chunk
+        for src_term, target_val, is_dnt in candidates:
+            if _contains_cjk(src_term):
+                pat = re.compile(re.escape(src_term))
+            else:
+                # For short all-uppercase acronyms (API, JWT, SQL), match case-sensitively
+                flags = 0 if (src_term.isupper() and len(src_term) <= 5) else re.IGNORECASE
+                pat = re.compile(
+                    rf"(?<![A-Za-z0-9_]){re.escape(src_term)}(?![A-Za-z0-9_])",
+                    flags=flags,
+                )
+
+            def _repl(match_obj: re.Match[str]) -> str:
+                nonlocal counter
+                tok = f"ZXK{counter:02d}Q"
+                counter += 1
+                token_map[tok] = match_obj.group(0) if is_dnt else target_val
+                return tok
+
+            out = pat.sub(_repl, out)
+        return out
+
+    rebuilt = "".join(
+        seg_text if is_protected else _mask_chunk(seg_text)
+        for is_protected, seg_text in segments
+    )
+    return rebuilt, token_map
+
+
+def restore_protected_terms(translated_text: str, token_map: dict[str, str]) -> str:
+    """Restore `ZXK00Q` placeholders back to their exact target or Do-Not-Translate strings."""
+    if not translated_text or not token_map:
+        return translated_text
+    out = translated_text
+    for tok, replacement in token_map.items():
+        # Match `ZXK00Q` even if model altered case or inserted thin spaces around digits
+        num_part = tok[3:-1]
+        flex_re = re.compile(rf"ZXK\s*{re.escape(num_part)}\s*Q", flags=re.IGNORECASE)
+        out = flex_re.sub(lambda _m, r=replacement: r, out)
+    return out
+
+
+def filter_safe_default_dnt(dnt_list: list[str], explicit_user_dnt: list[str]) -> list[str]:
+    """Filter out ambiguous lowercase default words (like 'main') unless explicitly requested by user."""
+    explicit_lower = {t.strip().lower() for t in explicit_user_dnt if t.strip()}
+    return [
+        t
+        for t in dnt_list
+        if t.strip().lower() not in _AMBIGUOUS_DEFAULT_DNT or t.strip().lower() in explicit_lower
+    ]

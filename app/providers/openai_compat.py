@@ -87,6 +87,20 @@ class _ThinkTagFilter:
         return rem
 
 
+def _build_messages(system_prompt: str | None, user_prompt: str) -> list[dict[str, str]]:
+    """Build OpenAI chat messages, omitting the `system` role when `system_prompt` is None/empty.
+
+    Models like Google `TranslateGemma` (Gemma 3 chat template) require a single `user` turn
+    with no separate `system` message.
+    """
+    if system_prompt and system_prompt.strip():
+        return [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+    return [{"role": "user", "content": user_prompt}]
+
+
 async def openai_compat_complete(
     *,
     client: httpx.AsyncClient,
@@ -94,7 +108,7 @@ async def openai_compat_complete(
     base_url: str,
     api_key: str,
     model: str,
-    system_prompt: str,
+    system_prompt: str | None,
     user_prompt: str,
     temperature: float,
     max_tokens: int,
@@ -102,10 +116,7 @@ async def openai_compat_complete(
 ) -> ProviderResult:
     payload: dict[str, Any] = {
         "model": model,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
+        "messages": _build_messages(system_prompt, user_prompt),
         "temperature": temperature,
         "max_tokens": max_tokens,
         "stream": False,
@@ -124,10 +135,16 @@ async def openai_compat_complete(
             f"Timeout calling {provider_name}: {exc}", provider_name=provider_name
         ) from exc
     except httpx.HTTPStatusError as exc:
+        body_hint = ""
+        try:
+            body_hint = f" ({exc.response.text[:160]})"
+        except Exception:
+            pass
         raise ProviderError(
-            f"HTTP {exc.response.status_code} from {provider_name}",
+            f"HTTP {exc.response.status_code} from {provider_name}{body_hint}",
             provider_name=provider_name,
             retryable=exc.response.status_code >= 500 or exc.response.status_code == 429,
+            status_code=exc.response.status_code,
         ) from exc
     except Exception as exc:
         raise ProviderError(
@@ -158,7 +175,7 @@ async def openai_compat_stream(
     base_url: str,
     api_key: str,
     model: str,
-    system_prompt: str,
+    system_prompt: str | None,
     user_prompt: str,
     temperature: float,
     max_tokens: int,
@@ -167,10 +184,7 @@ async def openai_compat_stream(
 ) -> AsyncIterator[StreamDelta]:
     payload: dict[str, Any] = {
         "model": model,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
+        "messages": _build_messages(system_prompt, user_prompt),
         "temperature": temperature,
         "max_tokens": max_tokens,
         "stream": True,
@@ -226,6 +240,7 @@ async def openai_compat_stream(
         raise ProviderError(
             f"Stream HTTP {exc.response.status_code} from {provider_name}",
             provider_name=provider_name,
+            status_code=exc.response.status_code,
         ) from exc
     except Exception as exc:
         raise ProviderError(

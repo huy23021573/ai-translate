@@ -40,6 +40,9 @@ class TestAPIAndWebUI(unittest.TestCase):
             self.assertEqual(res_html.status_code, 200)
             self.assertIn("text/html", res_html.headers["content-type"])
             self.assertIn("internalModeCheck", res_html.text)
+            self.assertIn("internalModelSelect", res_html.text)
+            self.assertIn("translategemma:12b", res_html.text)
+            self.assertIn("qwen3:14b", res_html.text)
             self.assertIn("targetLangSelect", res_html.text)
             self.assertIn("swapLangBtn", res_html.text)
             self.assertIn("tabDocBtn", res_html.text)
@@ -79,8 +82,12 @@ class TestAPIAndWebUI(unittest.TestCase):
 
             providers = client.get("/v1/providers")
             self.assertEqual(providers.status_code, 200)
-            names = {p["name"] for p in providers.json()}
+            prov_list = providers.json()
+            names = {p["name"] for p in prov_list}
             self.assertEqual(names, {"internal_llm", "public_llm"})
+            internal_entry = next(p for p in prov_list if p["name"] == "internal_llm")
+            self.assertIn("translategemma:12b", internal_entry["available_models"])
+            self.assertIn("qwen3:14b", internal_entry["available_models"])
 
             # Public mode -> public_llm
             tr_pub = client.post(

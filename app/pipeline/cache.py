@@ -41,16 +41,20 @@ def build_cache_key(
     tone: str,
     glossary_version: str,
     privacy_level: str,
+    model_hint: str = "",
 ) -> str:
+    key_dict: dict[str, str] = {
+        "text": normalize_for_cache(text),
+        "source_lang": source_lang,
+        "target_lang": target_lang,
+        "tone": (tone or "").strip().lower(),
+        "glossary_version": glossary_version,
+        "privacy_level": privacy_level,
+    }
+    if model_hint:
+        key_dict["model_hint"] = model_hint.strip().lower()
     payload = json.dumps(
-        {
-            "text": normalize_for_cache(text),
-            "source_lang": source_lang,
-            "target_lang": target_lang,
-            "tone": (tone or "").strip().lower(),
-            "glossary_version": glossary_version,
-            "privacy_level": privacy_level,
-        },
+        key_dict,
         ensure_ascii=False,
         sort_keys=True,
     )

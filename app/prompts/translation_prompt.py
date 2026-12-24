@@ -18,6 +18,21 @@ LANG_LABELS: dict[str, str] = {
     "zh-TW": "Tiếng Trung Phồn thể (Traditional Chinese)",
 }
 
+# Google TranslateGemma official single-turn prompt language names & BCP-47 codes
+TRANSLATEGEMMA_LANG_SPECS: dict[str, tuple[str, str]] = {
+    "vi": ("Vietnamese", "vi"),
+    "en": ("English", "en"),
+    "ja": ("Japanese", "ja"),
+    "ko": ("Korean", "ko"),
+    "zh-CN": ("Chinese (Simplified)", "zh-Hans"),
+    "zh-TW": ("Chinese (Traditional)", "zh-Hant"),
+}
+
+
+def is_translategemma_model(model_name: str | None) -> bool:
+    """Return True if `model_name` refers to a Google TranslateGemma model variant."""
+    return "translategemma" in (model_name or "").strip().lower()
+
 SOURCE_TO_VI_RULES: dict[str, str] = {
     "en": (
         "- Ưu tiên văn phong tiếng Việt tự nhiên, súc tích: chuyển câu bị động "
@@ -179,4 +194,30 @@ def build_user_prompt(text: str, *, target_lang: str = "vi") -> str:
     return (
         f"Dịch đoạn văn bản nằm trong thẻ <source_text> sau đây sang {target_lang_label}:\n"
         f"<source_text>\n{text}\n</source_text>"
+    )
+
+
+def build_translategemma_prompt(
+    text: str,
+    *,
+    source_lang: str,
+    target_lang: str = "vi",
+) -> str:
+    """Build Google's exact official TranslateGemma single-turn user prompt.
+
+    TranslateGemma expects NO system message and requires two blank lines (`\\n\\n\\n`)
+    immediately before the source text payload.
+    """
+    src_name, src_code = TRANSLATEGEMMA_LANG_SPECS.get(
+        source_lang, (source_lang, source_lang)
+    )
+    tgt_name, tgt_code = TRANSLATEGEMMA_LANG_SPECS.get(
+        target_lang, (target_lang, target_lang)
+    )
+    return (
+        f"You are a professional {src_name} ({src_code}) to {tgt_name} ({tgt_code}) translator. "
+        f"Your goal is to accurately convey the meaning and nuances of the original {src_name} text "
+        f"while adhering to {tgt_name} grammar, vocabulary, and cultural sensitivities.\n"
+        f"Produce only the {tgt_name} translation, without any additional explanations or commentary. "
+        f"Please translate the following {src_name} text into {tgt_name}:\n\n\n{text}"
     )

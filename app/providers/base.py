@@ -13,10 +13,18 @@ ProviderKind = Literal["internal_llm", "public_llm"]
 class ProviderError(RuntimeError):
     """Raised when a translation provider fails (timeout, HTTP, SSL, rate-limit, etc.)."""
 
-    def __init__(self, message: str, *, provider_name: str, retryable: bool = True) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider_name: str,
+        retryable: bool = True,
+        status_code: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.provider_name = provider_name
         self.retryable = retryable
+        self.status_code = status_code
 
 
 class AllProvidersFailedError(RuntimeError):
@@ -40,6 +48,9 @@ class ProviderRequest:
     previous_context: str | None = None
     retry_note: str | None = None
     temperature_override: float | None = None
+    preferred_model: str | None = None
+    strict_terms: dict[str, str] = field(default_factory=dict)
+    strict_dnt: list[str] = field(default_factory=list)
     metadata: dict[str, str] = field(default_factory=dict)
 
 
@@ -74,6 +85,10 @@ class TranslationProvider(ABC):
     is_internal: bool
     supports_streaming: bool
     enabled: bool = True
+
+    @property
+    def available_models(self) -> list[str]:
+        return [self.model_name] if self.model_name else []
 
     @abstractmethod
     async def translate(self, request: ProviderRequest) -> ProviderResult:

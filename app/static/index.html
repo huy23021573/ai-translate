@@ -93,6 +93,16 @@
             <input type="checkbox" id="internalModeCheck" />
             <span>Nội bộ</span>
           </label>
+
+          <select
+            id="internalModelSelect"
+            class="internal-model-select hidden"
+            title="Chọn model máy chủ nội bộ (TranslateGemma 12B hoặc Qwen3 14B) để dịch và so sánh"
+            aria-label="Model dịch nội bộ"
+          >
+            <option value="translategemma:12b" selected>TranslateGemma 12B</option>
+            <option value="qwen3:14b">Qwen3 14B</option>
+          </select>
         </div>
       </section>
 
@@ -131,7 +141,7 @@
 
       <!-- Subtle Internal Mode Ribbon -->
       <div id="internalRibbon" class="internal-ribbon hidden">
-        <strong>Chế độ Nội bộ đang bật:</strong> Dữ liệu chỉ được xử lý trên máy chủ nội bộ, không gửi ra ngoài.
+        <strong>Chế độ Nội bộ đang bật (<span id="internalRibbonModel">TranslateGemma 12B</span>):</strong> Dữ liệu chỉ được xử lý trên máy chủ nội bộ, không gửi ra ngoài.
       </div>
 
       <!-- VIEW 1: Two-Pane Text Translation Area -->

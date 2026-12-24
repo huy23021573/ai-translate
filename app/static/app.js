@@ -13,6 +13,21 @@
     "zh-TW": "Trung (Phồn)",
   };
 
+  const MODEL_DISPLAY_NAMES = {
+    "translategemma:12b": "TranslateGemma 12B",
+    "translategemma:4b": "TranslateGemma 4B",
+    "translategemma:27b": "TranslateGemma 27B",
+    "qwen3:14b": "Qwen3 14B",
+    "qwen3:8b": "Qwen3 8B",
+    "qwen3:32b": "Qwen3 32B",
+  };
+
+  function formatModelLabel(modelId) {
+    if (!modelId) return "";
+    const clean = String(modelId).replace(/^mock-/, "");
+    return MODEL_DISPLAY_NAMES[clean] || clean;
+  }
+
   const $ = (id) => document.getElementById(id);
   const el = {
     workspaceRoot: $("workspaceRoot"),
@@ -41,7 +56,9 @@
     dntInput: $("dntInput"),
     internalToggleWrap: $("internalToggleWrap"),
     internalModeCheck: $("internalModeCheck"),
+    internalModelSelect: $("internalModelSelect"),
     internalRibbon: $("internalRibbon"),
+    internalRibbonModel: $("internalRibbonModel"),
     sourcePaneTitle: $("sourcePaneTitle"),
     targetPaneTitle: $("targetPaneTitle"),
     sourceText: $("sourceText"),
@@ -165,6 +182,10 @@
     return el.internalModeCheck.checked;
   }
 
+  function getSelectedInternalModel() {
+    return el.internalModelSelect ? el.internalModelSelect.value : "";
+  }
+
   function getSourceLang() {
     return el.sourceLangSelect.value;
   }
@@ -199,6 +220,12 @@
   function syncInternalModeUI() {
     const isInternal = isInternalMode();
     el.internalToggleWrap.classList.toggle("active-internal", isInternal);
+    if (el.internalModelSelect) {
+      el.internalModelSelect.classList.toggle("hidden", !isInternal);
+    }
+    if (el.internalRibbonModel && el.internalModelSelect) {
+      el.internalRibbonModel.textContent = formatModelLabel(el.internalModelSelect.value);
+    }
     el.internalRibbon.classList.toggle("hidden", !isInternal);
     el.workspaceRoot.classList.toggle("is-internal", isInternal);
     syncLabels();
@@ -313,7 +340,8 @@
 
     if (info.provider_used) {
       const isInternal = info.provider_used === "internal_llm" || info.privacy_level === "private";
-      el.providerBadge.textContent = isInternal ? "Nội bộ" : "Công khai";
+      const modLabel = isInternal && info.model_used ? ` • ${formatModelLabel(info.model_used)}` : "";
+      el.providerBadge.textContent = isInternal ? `Nội bộ${modLabel}` : "Công khai";
       el.providerBadge.className = "meta-chip " + (isInternal ? "private" : "");
       el.providerBadge.classList.remove("hidden");
     }
@@ -362,10 +390,24 @@
     }
   }
 
-  function updateMetaBar(data) {
+  function maybeAddInternalModelFallbackNotice(requestedModel, actualModel, container) {
+    if (!requestedModel || !actualModel) return;
+    const cleanActual = String(actualModel).replace(/^mock-/, "");
+    if (cleanActual && cleanActual !== requestedModel) {
+      addAlert(
+        "warn",
+        `Model <strong>${escapeHtml(formatModelLabel(requestedModel))}</strong> chưa có trên máy chủ Nội bộ ` +
+          `(cài bằng <code>ollama pull ${escapeHtml(requestedModel)}</code>), hệ thống đã tự chuyển sang <strong>${escapeHtml(formatModelLabel(cleanActual))}</strong> nội bộ.`,
+        container
+      );
+    }
+  }
+
+  function updateMetaBar(data, requestedInternalModel = "") {
     el.metaBar.classList.remove("hidden");
     const isInternal = data.provider_used === "internal_llm" || data.privacy_level === "private";
-    el.metaMode.innerHTML = `Chế độ: <strong>${isInternal ? "Nội bộ" : "Công khai"}</strong>`;
+    const modelPart = data.model_used ? ` (${escapeHtml(formatModelLabel(data.model_used))})` : "";
+    el.metaMode.innerHTML = `Chế độ: <strong>${isInternal ? "Nội bộ" : "Công khai"}${modelPart}</strong>`;
     el.metaLatency.innerHTML = `Thời gian: <strong>${data.latency_ms ?? "-"} ms</strong>`;
     el.metaCache.innerHTML = data.cache_hit ? `<strong>Từ bộ nhớ đệm</strong>` : "";
 
@@ -381,6 +423,9 @@
 
     clearAlerts();
     renderMismatchAlert(data, el.alertStack, runTranslation);
+    if (isInternal && requestedInternalModel) {
+      maybeAddInternalModelFallbackNotice(requestedInternalModel, data.model_used, el.alertStack);
+    }
 
     if (data.pii_detected) {
       const types = (data.pii_types || []).join(", ");
@@ -458,10 +503,12 @@
     }
 
     const mode = isInternalMode() ? "internal" : "public";
+    const internalModel = mode === "internal" ? getSelectedInternalModel() : null;
     return {
       source_lang: getSourceLang(),
       target_lang: getTargetLang(),
       mode,
+      internal_model: internalModel || null,
       tone: tone || null,
       is_confidential: mode === "internal",
       glossary,
@@ -580,7 +627,7 @@
         const merged = { ...metaInfo, ...data };
         updateHeaderBadges(merged);
         renderOutputText(data.translated_text ?? streamedText);
-        updateMetaBar(merged);
+        updateMetaBar(merged, payload.internal_model || "");
         saveHistoryEntry({
           source: payload.text,
           translated: data.translated_text ?? streamedText,
@@ -846,7 +893,9 @@
     el.cmpOutName.textContent = cmp.output_filename;
 
     const isPriv = job.privacy_level === "private";
-    el.cmpModeBadge.textContent = isPriv ? "Nội bộ" : "Công khai";
+    const activeDocModel = job.model_used || cmp.model_used || "";
+    const docModelSuffix = isPriv && activeDocModel ? ` • ${formatModelLabel(activeDocModel)}` : "";
+    el.cmpModeBadge.textContent = isPriv ? `Nội bộ${docModelSuffix}` : "Công khai";
     el.cmpModeBadge.className = "meta-chip " + (isPriv ? "private" : "");
 
     const srcName = LANG_NAMES[job.detected_lang] || job.detected_lang || "Gốc";
@@ -867,6 +916,13 @@
     // Alerts (mismatch / PII / fallback)
     el.cmpAlertStack.innerHTML = "";
     renderMismatchAlert(job, el.cmpAlertStack, runDocumentTranslation);
+    if (isPriv && state.lastDocRequestedInternalModel) {
+      maybeAddInternalModelFallbackNotice(
+        state.lastDocRequestedInternalModel,
+        activeDocModel,
+        el.cmpAlertStack
+      );
+    }
     if (job.pii_detected) {
       const types = (job.pii_types || []).join(", ");
       addAlert(
@@ -1022,11 +1078,13 @@
     el.docActiveView.classList.remove("hidden");
 
     const opts = collectCommonOptions();
+    state.lastDocRequestedInternalModel = opts.internal_model || "";
     const formData = new FormData();
     formData.append("file", state.selectedFile);
     formData.append("source_lang", opts.source_lang);
     formData.append("target_lang", opts.target_lang);
     formData.append("mode", opts.mode);
+    formData.append("internal_model", opts.internal_model || "");
     formData.append("tone", opts.tone || "");
     formData.append("is_confidential", String(opts.is_confidential));
     formData.append("glossary_json", JSON.stringify(opts.glossary));
@@ -1110,6 +1168,33 @@
   el.swapLangBtn.addEventListener("click", swapLanguages);
 
   el.internalModeCheck.addEventListener("change", syncInternalModeUI);
+  if (el.internalModelSelect) {
+    el.internalModelSelect.addEventListener("change", syncInternalModeUI);
+  }
+
+  async function loadInternalModelsFromServer() {
+    if (!el.internalModelSelect) return;
+    try {
+      const res = await fetch("/v1/providers");
+      if (!res.ok) return;
+      const providers = await res.json();
+      const internalProv = (providers || []).find((p) => p.name === "internal_llm");
+      if (!internalProv || !Array.isArray(internalProv.available_models)) return;
+      const models = internalProv.available_models.filter(Boolean);
+      if (!models.length) return;
+      el.internalModelSelect.innerHTML = models
+        .map(
+          (m, idx) =>
+            `<option value="${escapeHtml(m)}"${idx === 0 ? " selected" : ""}>${escapeHtml(
+              formatModelLabel(m)
+            )}</option>`
+        )
+        .join("");
+      syncInternalModeUI();
+    } catch {
+      // Keep default options
+    }
+  }
 
   el.tonePreset.addEventListener("change", () => {
     const isCustom = el.tonePreset.value === "custom";
@@ -1250,6 +1335,7 @@
   // --- Bootstrap ---
   initTheme();
   syncInternalModeUI();
+  loadInternalModelsFromServer();
   addGlossaryRow();
   updateGlossaryBadge();
   updateCounters();

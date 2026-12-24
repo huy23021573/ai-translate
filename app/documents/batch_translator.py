@@ -24,13 +24,14 @@ from app.models.schemas import (
     TranslationMode,
 )
 from app.pipeline.cache import CachedTranslation, build_cache_key
+from app.pipeline.glossary import Glossary
 from app.pipeline.lang_detect import detect_language_with_mismatch
 from app.pipeline.postprocess import (
     clean_translation_output,
     find_leaked_source_segments,
 )
 from app.pipeline.service import TranslationService
-from app.prompts.translation_prompt import LANG_LABELS
+from app.prompts.translation_prompt import LANG_LABELS, is_translategemma_model
 from app.providers.base import AllProvidersFailedError, ProviderError, ProviderRequest
 from app.routing.router import RoutingDecision
 
@@ -127,6 +128,7 @@ class BatchSegmentTranslator:
         target_lang: str,
         tone: str,
         glossary_section: str,
+        preferred_model: str | None = None,
     ) -> tuple[dict[int, str], str, str, bool, int, int]:
         """Translate one batch of `(idx, text)` using `<seg id="idx">...</seg>` XML protocol."""
         target_label = LANG_LABELS.get(target_lang, target_lang)
@@ -159,6 +161,7 @@ class BatchSegmentTranslator:
             tone=tone,
             glossary_section=glossary_section,
             retry_note=batch_instruction,
+            preferred_model=preferred_model if decision.is_private else None,
         )
 
         errors: list[str] = []
@@ -200,6 +203,7 @@ class BatchSegmentTranslator:
         source_lang: SourceLang = "auto",
         target_lang: TargetLang = "vi",
         mode: TranslationMode = "public",
+        internal_model: str | None = None,
         tone: str | None = None,
         is_confidential: bool = False,
         glossary: dict[str, str] | None = None,
@@ -214,7 +218,15 @@ class BatchSegmentTranslator:
             plain_joined or "Hello", source_lang
         )
         effective_tone = (tone or "").strip() or self.service.settings.default_tone
-        merged_glossary = self.service.base_glossary.merge(
+        effective_base = (
+            self.service.base_glossary
+            if target_lang == "vi"
+            else Glossary(
+                terms={},
+                do_not_translate=self.service.base_glossary.do_not_translate,
+            )
+        )
+        merged_glossary = effective_base.merge(
             extra_terms=glossary or {},
             extra_dnt=do_not_translate or [],
         )
@@ -229,6 +241,10 @@ class BatchSegmentTranslator:
             is_confidential=is_confidential,
         )
         effective_mode: TranslationMode = "internal" if decision.is_private else "public"
+        effective_internal_model = (
+            (internal_model or "").strip() or None if decision.is_private else None
+        )
+        model_hint = effective_internal_model or ""
 
         # Deduplicate translatable segments while remembering original positions
         unique_list: list[str] = []
@@ -274,6 +290,7 @@ class BatchSegmentTranslator:
                 tone=effective_tone,
                 glossary_version=merged_glossary.version,
                 privacy_level=decision.privacy_level,
+                model_hint=model_hint,
             )
             cached = await self.service.cache.get(c_key)
             if cached is not None:
@@ -288,7 +305,59 @@ class BatchSegmentTranslator:
         done_count = len(translated_unique)
         await self._notify(progress_cb, done_count, total_unique, "translating")
 
-        # Step 2: Batch translate remaining segments
+        # Determine if primary candidate is a dedicated TranslateGemma model
+        candidates = self.service.router.assert_safe_candidates(decision)
+        primary_resolved_model = ""
+        if candidates:
+            resolver = getattr(candidates[0], "resolve_model", None)
+            primary_resolved_model = (
+                str(resolver(effective_internal_model))
+                if callable(resolver)
+                else candidates[0].model_name
+            )
+        use_native_single_segment = (
+            candidates
+            and candidates[0].backend != "mock"
+            and is_translategemma_model(primary_resolved_model)
+        )
+
+        if use_native_single_segment and pending:
+            # Dedicated TranslateGemma path: skip `<seg>` XML batching and `<rN>` tags so
+            # TranslateGemma receives 100% pure single-turn text payloads concurrently.
+            sem = asyncio.Semaphore(4)
+
+            async def _translate_one_tg(u_idx: int, raw_seg: str) -> None:
+                nonlocal done_count
+                clean_src = _INLINE_TAG_STRIP_RE.sub("", raw_seg).strip()
+                async with sem:
+                    single_resp = await self.service.translate(
+                        TranslateRequest(
+                            text=clean_src or raw_seg,
+                            source_lang=detected_lang,
+                            target_lang=target_lang,
+                            mode=effective_mode,
+                            internal_model=effective_internal_model,
+                            tone=effective_tone,
+                            is_confidential=decision.is_private,
+                            glossary=glossary or {},
+                            do_not_translate=do_not_translate or [],
+                        )
+                    )
+                translated_unique[u_idx] = single_resp.translated_text
+                stats.provider_used = single_resp.provider_used
+                stats.model_used = single_resp.model_used
+                stats.fallback_triggered = (
+                    stats.fallback_triggered or single_resp.fallback_triggered
+                )
+                stats.input_tokens += single_resp.input_tokens
+                stats.output_tokens += single_resp.output_tokens
+                done_count += 1
+                await self._notify(progress_cb, done_count, total_unique, "translating")
+
+            await asyncio.gather(*(_translate_one_tg(i, s) for i, s in pending))
+            pending = []
+
+        # Step 2: Batch translate remaining segments (for Qwen3 / Gemini / mock)
         is_cjk = (
             detected_lang in _CJK_LANGS
             or actual_lang in _CJK_LANGS
@@ -310,6 +379,7 @@ class BatchSegmentTranslator:
                         target_lang=target_lang,
                         tone=effective_tone,
                         glossary_section=glossary_match.format_prompt_section(),
+                        preferred_model=effective_internal_model,
                     )
                 )
                 stats.provider_used = prov_name
@@ -347,6 +417,7 @@ class BatchSegmentTranslator:
                         tone=effective_tone,
                         glossary_version=merged_glossary.version,
                         privacy_level=decision.privacy_level,
+                        model_hint=model_hint,
                     )
                     await self.service.cache.set(
                         c_key,
@@ -365,6 +436,7 @@ class BatchSegmentTranslator:
                             source_lang=detected_lang,
                             target_lang=target_lang,
                             mode=effective_mode,
+                            internal_model=effective_internal_model,
                             tone=effective_tone,
                             is_confidential=decision.is_private,
                             glossary=glossary or {},

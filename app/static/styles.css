@@ -413,6 +413,22 @@ html, body {
   font-weight: 600;
 }
 
+.internal-model-select {
+  font-family: inherit;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--private);
+  background: var(--private-soft);
+  color: var(--private);
+  font-size: 0.83rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.internal-model-select:focus {
+  outline: 2px solid rgba(124, 58, 237, 0.25);
+}
+
 .sub-bar {
   background: var(--surface);
   border: 1px solid var(--border);

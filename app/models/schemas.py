@@ -27,6 +27,10 @@ class TranslateRequest(BaseModel):
         default="public",
         description="Translation mode: 'public' (Cloud LLM) or 'internal' (Self-hosted private LLM).",
     )
+    internal_model: str | None = Field(
+        default=None,
+        description="Optional internal model selector (e.g. 'translategemma:12b' or 'qwen3:14b').",
+    )
     tone: str | None = Field(
         default=None,
         description="Desired Vietnamese tone/register (e.g. 'Trang trọng', 'Thân mật').",
@@ -80,6 +84,7 @@ class ProviderStatus(BaseModel):
     kind: Literal["internal_llm", "public_llm"]
     backend: str
     model: str
+    available_models: list[str] = Field(default_factory=list)
     is_internal: bool
     supports_streaming: bool
     enabled: bool

@@ -151,8 +151,11 @@ def _make_sample_pdf(*, include_pii_on_page2: bool = False, scan_only: bool = Fa
     return raw
 
 
-def _build_doc_service() -> tuple[DocumentTranslationService, dict[str, _BatchAwareDocFakeProvider]]:
+def _build_doc_service(
+    *, enable_paddle: bool = False
+) -> tuple[DocumentTranslationService, dict[str, _BatchAwareDocFakeProvider]]:
     settings = Settings()
+    settings.paddle_layout.enabled = enable_paddle
     providers = {
         "public_llm": _BatchAwareDocFakeProvider(
             name="public_llm", kind="public_llm", is_internal=False, prefix="[PUB]"
@@ -282,6 +285,7 @@ class TestDocumentTranslation(unittest.IsolatedAsyncioTestCase):
         settings = Settings()
         settings.public_llm.backend = "mock"
         settings.internal_llm.backend = "mock"
+        settings.paddle_layout.enabled = False
         app = create_app(settings)
 
         raw_docx = _make_sample_docx()
@@ -516,6 +520,93 @@ class TestDocumentTranslation(unittest.IsolatedAsyncioTestCase):
 
         # Row 2: only 2 cells emitted because Col 0 is occupied by Row 1's rowspan=2!
         self.assertEqual(len(t_lay["rows"][2]), 2)
+
+    async def test_paddle_hybrid_pdf_layout_formula_shielding_and_scanned_ocr(self) -> None:
+        """Integration test: verifies Paddle layout formula protection + real PP-DocLayout-M & PaddleOCR on scanned PDF."""
+        from app.documents.paddle_layout import PaddleLayoutRegion, is_paddle_available
+        from app.documents.pdf_translator import _extract_page_slots
+
+        # 1. Verify formula/seal protected-region shielding in `_extract_page_slots`
+        pdf = pymupdf.open()
+        p = pdf.new_page(width=595, height=842)
+        p.insert_text((55, 90), "Introduction to the optimization theorem.", fontsize=12)
+        p.insert_text((180, 160), "Sigma(x_i + alpha_j) = Beta_max", fontsize=12)
+        p.insert_text((55, 230), "Conclusion of experimental evaluation.", fontsize=12)
+
+        synthetic_regions = [
+            PaddleLayoutRegion(
+                region_id=0,
+                kind="text",
+                label="text",
+                rect=pymupdf.Rect(50, 70, 520, 110),
+                score=0.92,
+            ),
+            PaddleLayoutRegion(
+                region_id=1,
+                kind="protected",
+                label="display_formula",
+                rect=pymupdf.Rect(160, 140, 430, 180),
+                score=0.95,
+            ),
+            PaddleLayoutRegion(
+                region_id=2,
+                kind="text",
+                label="text",
+                rect=pymupdf.Rect(50, 210, 520, 250),
+                score=0.91,
+            ),
+        ]
+        slots = _extract_page_slots(p, 0, layout_regions=synthetic_regions)
+        slot_texts = [s.text for s in slots]
+        pdf.close()
+
+        self.assertEqual(len(slot_texts), 2)
+        self.assertTrue(any("Introduction" in t for t in slot_texts))
+        self.assertTrue(any("Conclusion" in t for t in slot_texts))
+        # Protected formula region must NOT be extracted for redaction/translation!
+        self.assertFalse(any("Sigma" in t for t in slot_texts))
+
+        if not is_paddle_available():
+            return
+
+        # 2. Build a 100% raster SCANNED PDF (0 embedded text glyphs — pure PNG image of English text!)
+        src_doc = pymupdf.open()
+        sp = src_doc.new_page(width=595, height=400)
+        sp.insert_text((70, 110), "Quarterly Security Report", fontsize=20)
+        sp.insert_text(
+            (70, 165),
+            "Internal deployment architecture preserves strict data privacy.",
+            fontsize=13,
+        )
+        raster_png = sp.get_pixmap(dpi=150, alpha=False).tobytes("png")
+        src_doc.close()
+
+        scanned_doc = pymupdf.open()
+        scan_page = scanned_doc.new_page(width=595, height=400)
+        scan_page.insert_image(pymupdf.Rect(0, 0, 595, 400), stream=raster_png)
+        # Confirm input PDF truly has ZERO digital text layer
+        self.assertEqual(scan_page.get_text("text").strip(), "")
+        scanned_bytes = scanned_doc.tobytes()
+        scanned_doc.close()
+
+        doc_service, providers = _build_doc_service(enable_paddle=True)
+        res = await doc_service.translate_document(
+            scanned_bytes,
+            filename="scanned_report.pdf",
+            source_lang="en",
+            target_lang="vi",
+            mode="internal",
+            internal_model="translategemma:12b",
+        )
+        self.assertEqual(res.stats.privacy_level, "private")
+        self.assertEqual(len(providers["public_llm"].calls), 0)
+
+        out_pdf = pymupdf.open(stream=res.content, filetype="pdf")
+        try:
+            rendered_text = out_pdf[0].get_text("text")
+            self.assertIn("Tiếng Việt", rendered_text)
+        finally:
+            out_pdf.close()
 
 
 if __name__ == "__main__":

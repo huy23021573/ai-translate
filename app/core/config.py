@@ -67,11 +67,29 @@ class InternalLLMSettings(BaseModel):
     backend: Literal["openai_compat", "mock"] = "mock"
     base_url: str = "http://localhost:11434/v1"
     api_key: str = "ollama"
-    model: str = "qwen3:14b"
+    model: str = "translategemma:12b"
+    secondary_model: str = "qwen3:14b"
     temperature: float = Field(default=0.1, ge=0.0, le=1.0)
     max_tokens: int = Field(default=2048, ge=64)
     disable_thinking: bool = True
     verify_ssl: bool = False
+
+    @property
+    def available_models(self) -> list[str]:
+        out: list[str] = []
+        for candidate in (self.model, self.secondary_model):
+            cleaned = (candidate or "").strip()
+            if cleaned and cleaned not in out:
+                out.append(cleaned)
+        return out
+
+
+class PaddleLayoutSettings(BaseModel):
+    enabled: bool = True
+    layout_model: str = "PP-DocLayout-M"
+    ocr_scanned_pdf: bool = True
+    render_dpi: int = Field(default=120, ge=72, le=220)
+    score_threshold: float = Field(default=0.38, ge=0.1, le=0.95)
 
 
 class PublicLLMSettings(BaseModel):
@@ -105,6 +123,7 @@ class Settings(BaseModel):
 
     internal_llm: InternalLLMSettings = Field(default_factory=InternalLLMSettings)
     public_llm: PublicLLMSettings = Field(default_factory=PublicLLMSettings)
+    paddle_layout: PaddleLayoutSettings = Field(default_factory=PaddleLayoutSettings)
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -150,7 +169,8 @@ class Settings(BaseModel):
                     "INTERNAL_LLM_BASE_URL", "http://localhost:11434/v1"
                 ),
                 api_key=_get_str("INTERNAL_LLM_API_KEY", "ollama"),
-                model=_get_str("INTERNAL_LLM_MODEL", "qwen3:14b"),
+                model=_get_str("INTERNAL_LLM_MODEL", "translategemma:12b"),
+                secondary_model=_get_str("INTERNAL_LLM_SECONDARY_MODEL", "qwen3:14b"),
                 temperature=_get_float("INTERNAL_LLM_TEMPERATURE", 0.1),
                 max_tokens=_get_int("INTERNAL_LLM_MAX_TOKENS", 2048),
                 disable_thinking=_get_bool("INTERNAL_LLM_DISABLE_THINKING", True),
@@ -167,5 +187,12 @@ class Settings(BaseModel):
                 model=_get_str("PUBLIC_LLM_MODEL", "gemini-2.5-flash"),
                 temperature=_get_float("PUBLIC_LLM_TEMPERATURE", 0.1),
                 max_tokens=_get_int("PUBLIC_LLM_MAX_TOKENS", 4096),
+            ),
+            paddle_layout=PaddleLayoutSettings(
+                enabled=_get_bool("PADDLE_LAYOUT_ENABLED", True),
+                layout_model=_get_str("PADDLE_LAYOUT_MODEL", "PP-DocLayout-M"),
+                ocr_scanned_pdf=_get_bool("PADDLE_OCR_SCANNED_PDF", True),
+                render_dpi=_get_int("PADDLE_LAYOUT_DPI", 120),
+                score_threshold=_get_float("PADDLE_LAYOUT_SCORE_THRESHOLD", 0.38),
             ),
         )

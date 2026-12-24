@@ -13,6 +13,7 @@ Preserves:
 
 from __future__ import annotations
 
+import asyncio
 import html
 import re
 import sys
@@ -20,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from app.core.config import PaddleLayoutSettings
 from app.documents.batch_translator import (
     BatchSegmentTranslator,
     BatchTranslationStats,
@@ -27,6 +29,13 @@ from app.documents.batch_translator import (
     is_translatable_segment,
 )
 from app.documents.docx_translator import DocumentFormatError
+from app.documents.paddle_layout import (
+    PaddleLayoutRegion,
+    ScannedOcrBlock,
+    detect_page_layout_sync,
+    extract_scanned_page_ocr_sync,
+    render_page_rgb_array,
+)
 from app.models.schemas import SourceLang, TargetLang, TranslationMode
 
 _CJK_CHAR_RE = re.compile(
@@ -143,6 +152,7 @@ class _PdfTextSlot:
     font_category: str
     color_hex: str
     align: str
+    bg_fill_rgb: tuple[float, float, float] | None = None
 
 
 def _detect_table_cells(
@@ -357,6 +367,39 @@ def _extract_ruled_segments(
     return h_lines, v_lines
 
 
+def _find_containing_layout_region(
+    rect: Any, regions: list[PaddleLayoutRegion]
+) -> PaddleLayoutRegion | None:
+    """Return the narrowest non-table Paddle layout region containing `rect`'s center point."""
+    if not regions:
+        return None
+    cx = (rect.x0 + rect.x1) * 0.5
+    cy = (rect.y0 + rect.y1) * 0.5
+
+    best_text_reg: PaddleLayoutRegion | None = None
+    best_text_area = float("inf")
+    best_prot_reg: PaddleLayoutRegion | None = None
+    best_prot_area = float("inf")
+
+    for reg in regions:
+        if reg.kind == "table":
+            continue
+        if (reg.rect.x0 - 2.0) <= cx <= (reg.rect.x1 + 2.0) and (
+            reg.rect.y0 - 2.0
+        ) <= cy <= (reg.rect.y1 + 2.0):
+            area = reg.rect.width * reg.rect.height
+            if reg.kind in {"title", "text", "header_footer"}:
+                if area < best_text_area:
+                    best_text_area = area
+                    best_text_reg = reg
+            elif reg.kind == "protected":
+                if area < best_prot_area:
+                    best_prot_area = area
+                    best_prot_reg = reg
+
+    return best_text_reg if best_text_reg is not None else best_prot_reg
+
+
 def _find_containing_cell(rect: Any, cells: list[Any]) -> int | None:
     """Return index of the narrowest table cell containing `rect`'s center point."""
     cx = (rect.x0 + rect.x1) * 0.5
@@ -538,13 +581,25 @@ def _can_merge_vertical_fragments(
     if prev["cell_idx"] != nxt["cell_idx"]:
         return False
 
+    # 1b. When Paddle `PP-DocLayout` regions exist, NEVER merge across distinct visual blocks!
+    prev_reg = prev.get("region_id")
+    nxt_reg = nxt.get("region_id")
+    if prev_reg != nxt_reg and (prev_reg is not None or nxt_reg is not None):
+        return False
+    same_paddle_region = prev_reg is not None and prev_reg == nxt_reg
+
     # 2. Must be strictly below previous line (NEVER merge side-by-side columns on the same row!)
     if r_nxt.y0 < r_prev.y0 + r_prev.height * 0.5:
         return False
 
     line_h = max(6.0, r_prev.height)
     v_gap = r_nxt.y0 - r_prev.y1
-    max_v_gap = line_h * (0.65 if prev["cell_idx"] is not None else 0.48)
+    if prev["cell_idx"] is not None:
+        max_v_gap = line_h * 0.65
+    elif same_paddle_region:
+        max_v_gap = line_h * 0.85
+    else:
+        max_v_gap = line_h * 0.48
     if v_gap > max_v_gap or v_gap < -line_h * 0.35:
         return False
 
@@ -564,9 +619,12 @@ def _can_merge_vertical_fragments(
     if _BULLET_START_RE.match(nxt["text"]):
         return False
 
-    # 5. Column X-alignment check: must share left edge OR center axis
+    # 5. Column X-alignment check: must share left edge (allowing first-line indent in same Paddle box) OR center axis
     first_rect = group_lines[0]["rect"]
-    same_left = abs(r_nxt.x0 - r_prev.x0) <= 14.0 or abs(r_nxt.x0 - first_rect.x0) <= 14.0
+    left_tol = 28.0 if same_paddle_region else 14.0
+    same_left = (
+        abs(r_nxt.x0 - r_prev.x0) <= left_tol or abs(r_nxt.x0 - first_rect.x0) <= left_tol
+    )
     prev_cx = (r_prev.x0 + r_prev.x1) * 0.5
     nxt_cx = (r_nxt.x0 + r_nxt.x1) * 0.5
     same_center = abs(nxt_cx - prev_cx) <= 10.0
@@ -580,7 +638,8 @@ def _can_merge_vertical_fragments(
         return False
 
     if (
-        abs(r_nxt.x0 - r_prev.x0) > 16.0
+        not same_paddle_region
+        and abs(r_nxt.x0 - r_prev.x0) > 16.0
         and prev["text"].rstrip().endswith((".", "!", "?", ":", "。", "！", "？"))
     ):
         return False
@@ -588,16 +647,75 @@ def _can_merge_vertical_fragments(
     return True
 
 
-def _extract_page_slots(page: Any, page_index: int) -> list[_PdfTextSlot]:
-    """Extract logical paragraph/heading/cell text slots from a PDF page."""
+def _slots_from_scanned_ocr_blocks(
+    page_rect: Any,
+    page_index: int,
+    ocr_blocks: list[ScannedOcrBlock],
+) -> list[_PdfTextSlot]:
+    """Convert `PaddleOCR` recognized blocks on a scanned page into in-place `_PdfTextSlot` items."""
+    import pymupdf
+
+    slots: list[_PdfTextSlot] = []
+    all_rects = [b.rect for b in ocr_blocks]
+    for idx, blk in enumerate(ocr_blocks):
+        r = pymupdf.Rect(blk.rect)
+        right_limit = page_rect.x1 - 8.0
+        bottom_limit = min(page_rect.y1 - 6.0, r.y1 + max(5.0, blk.font_size * 0.5))
+        for j, other in enumerate(all_rects):
+            if j == idx:
+                continue
+            if other.y1 > r.y0 + 1.0 and other.y0 < r.y1 - 1.0 and other.x0 >= r.x1 - 1.0:
+                right_limit = min(right_limit, other.x0 - 2.5)
+        insert_x1 = min(right_limit, max(r.x1 + 24.0, r.x0 + r.width * 1.35))
+        for j, other in enumerate(all_rects):
+            if j == idx:
+                continue
+            if other.x1 > r.x0 + 1.5 and other.x0 < insert_x1 - 1.5 and other.y0 >= r.y1 - 1.0:
+                bottom_limit = min(bottom_limit, other.y0 - 1.5)
+
+        redact_rect = pymupdf.Rect(r.x0 - 1.0, r.y0 - 1.0, r.x1 + 1.0, r.y1 + 1.0) & page_rect
+        insert_rect = pymupdf.Rect(
+            r.x0,
+            max(page_rect.y0 + 1.5, r.y0 - 1.0),
+            max(r.x1, insert_x1),
+            max(r.y1, bottom_limit),
+        )
+        slots.append(
+            _PdfTextSlot(
+                page_index=page_index,
+                redact_rect=redact_rect,
+                insert_rect=insert_rect,
+                text=blk.text,
+                font_size=blk.font_size,
+                is_bold=blk.is_bold,
+                is_italic=False,
+                font_category="sans",
+                color_hex=blk.ink_color_hex,
+                align=blk.align,
+                bg_fill_rgb=blk.bg_fill_rgb,
+            )
+        )
+    return slots
+
+
+def _extract_page_slots(
+    page: Any,
+    page_index: int,
+    *,
+    layout_regions: list[PaddleLayoutRegion] | None = None,
+    scanned_ocr_blocks: list[ScannedOcrBlock] | None = None,
+) -> list[_PdfTextSlot]:
+    """Extract logical paragraph/heading/cell text slots fusing Paddle `PP-DocLayout` + `PyMuPDF`."""
     import pymupdf
 
     page_rect = page.rect
     h_lines, v_lines = _extract_ruled_segments(page)
     table_cells = _detect_table_cells(page, h_lines, v_lines)
     text_dict = page.get_text("dict")
+    regions = layout_regions or []
 
     all_fragments: list[dict[str, Any]] = []
+    has_any_digital_span = False
     for b_idx, block in enumerate(text_dict.get("blocks") or []):
         if block.get("type") != 0:
             continue
@@ -606,14 +724,27 @@ def _extract_page_slots(page: Any, page_index: int) -> list[_PdfTextSlot]:
             if abs(float(direction[0]) - 1.0) > 0.08 or abs(float(direction[1])) > 0.08:
                 continue
             for frag in _split_line_into_column_fragments(ln, table_cells, v_lines):
+                has_any_digital_span = True
                 frag["block_idx"] = b_idx
+                frag["region_id"] = None
+                frag["region_rect"] = None
+                if frag["cell_idx"] is None and regions:
+                    matched_reg = _find_containing_layout_region(frag["rect"], regions)
+                    if matched_reg is not None:
+                        if matched_reg.kind == "protected":
+                            # Shield math formulas, chart axes, seals & page numbers from redaction!
+                            continue
+                        frag["region_id"] = matched_reg.region_id
+                        frag["region_rect"] = matched_reg.rect
                 all_fragments.append(frag)
 
     if not all_fragments:
+        if not has_any_digital_span and scanned_ocr_blocks:
+            return _slots_from_scanned_ocr_blocks(page_rect, page_index, scanned_ocr_blocks)
         return []
 
     # Group fragments: inside a detected table cell, sort by y0 within that cell;
-    # outside table cells, sort within `(block_idx, x-column)` by y0.
+    # outside table cells, group by Paddle `region_id` (when detected) or `(block_idx, x-column)`.
     raw_groups: list[dict[str, Any]] = []
 
     # A. Table-cell fragments: strictly isolated per `cell_idx`!
@@ -631,20 +762,20 @@ def _extract_page_slots(page: Any, page_index: int) -> list[_PdfTextSlot]:
         cur: list[dict[str, Any]] = []
         for frag in c_frags:
             if cur and not _can_merge_vertical_fragments(cur, frag, h_lines):
-                raw_groups.append({"lines": cur, "cell_idx": c_idx})
+                raw_groups.append({"lines": cur, "cell_idx": c_idx, "region_rect": None})
                 cur = []
             cur.append(frag)
         if cur:
-            raw_groups.append({"lines": cur, "cell_idx": c_idx})
+            raw_groups.append({"lines": cur, "cell_idx": c_idx, "region_rect": None})
 
-    # B. Non-table fragments: group per PDF block while never merging side-by-side columns
-    by_block: dict[int, list[dict[str, Any]]] = {}
+    # B. Non-table fragments: group per Paddle layout region (if matched) else per PDF block
+    by_bucket: dict[tuple[str, int], list[dict[str, Any]]] = {}
     for frag in free_frags:
-        by_block.setdefault(int(frag["block_idx"]), []).append(frag)
+        rid = frag.get("region_id")
+        bucket_key = ("reg", int(rid)) if rid is not None else ("blk", int(frag["block_idx"]))
+        by_bucket.setdefault(bucket_key, []).append(frag)
 
-    for _b_idx, b_frags in by_block.items():
-        # Sort primarily top-to-bottom, left-to-right, then greedily attach each line
-        # to an existing open column group directly above it (handles 2-column borderless layouts!)
+    for _b_key, b_frags in by_bucket.items():
         b_frags.sort(key=lambda f: (round(f["rect"].y0, 1), round(f["rect"].x0, 1)))
         open_groups: list[list[dict[str, Any]]] = []
         for frag in b_frags:
@@ -658,7 +789,13 @@ def _extract_page_slots(page: Any, page_index: int) -> list[_PdfTextSlot]:
             else:
                 open_groups.append([frag])
         for grp in open_groups:
-            raw_groups.append({"lines": grp, "cell_idx": None})
+            raw_groups.append(
+                {
+                    "lines": grp,
+                    "cell_idx": None,
+                    "region_rect": grp[0].get("region_rect"),
+                }
+            )
 
     # Sort all groups into natural reading order (top-to-bottom, left-to-right)
     raw_groups.sort(
@@ -682,6 +819,7 @@ def _extract_page_slots(page: Any, page_index: int) -> list[_PdfTextSlot]:
                 "rect": union_rect,
                 "lines": g_lines,
                 "cell_idx": grp["cell_idx"],
+                "region_rect": grp.get("region_rect"),
                 "text": joined_text,
                 "size": float(best_item["size"]),
                 "bold": bool(best_item["bold"]),
@@ -726,7 +864,16 @@ def _extract_page_slots(page: Any, page_index: int) -> list[_PdfTextSlot]:
         # Pass 2: Compute horizontal box `[insert_x0, insert_x1]` and column alignment
         align = "left"
         insert_x0 = r.x0
-        insert_x1 = min(right_limit, max(r.x1 + 36.0, r.x0 + r.width * 1.75))
+        reg_rect = item.get("region_rect")
+        if (
+            reg_rect is not None
+            and cell_rect is None
+            and not has_band_neighbor
+            and reg_rect.width <= max(r.width * 1.6, r.width + 85.0)
+        ):
+            insert_x1 = min(right_limit, max(r.x1 + 12.0, reg_rect.x1 - 1.0))
+        else:
+            insert_x1 = min(right_limit, max(r.x1 + 36.0, r.x0 + r.width * 1.75))
 
         if cell_rect is not None:
             # Clamp strictly within detected table cell boundaries!
@@ -920,10 +1067,12 @@ async def translate_pdf_bytes(
     source_lang: SourceLang = "auto",
     target_lang: TargetLang = "vi",
     mode: TranslationMode = "public",
+    internal_model: str | None = None,
     tone: str | None = None,
     is_confidential: bool = False,
     glossary: dict[str, str] | None = None,
     do_not_translate: list[str] | None = None,
+    paddle_settings: PaddleLayoutSettings | None = None,
     progress_cb: ProgressCallback | None = None,
 ) -> tuple[bytes, str, BatchTranslationStats, list[PdfPageMeta]]:
     """Translate a PDF file in-place preserving layout, tables, graphics, images, and typography."""
@@ -942,15 +1091,48 @@ async def translate_pdf_bytes(
             "File PDF đang được đặt mật khẩu bảo vệ. Vui lòng gỡ mật khẩu trước khi dịch."
         )
 
+    use_paddle = paddle_settings is not None and paddle_settings.enabled
+
     try:
         all_slots: list[_PdfTextSlot] = []
         for p_idx in range(len(doc)):
-            all_slots.extend(_extract_page_slots(doc[p_idx], p_idx))
+            page = doc[p_idx]
+            layout_regions: list[PaddleLayoutRegion] = []
+            ocr_blocks: list[ScannedOcrBlock] = []
+
+            if use_paddle and paddle_settings is not None:
+                pre_rendered = await asyncio.to_thread(
+                    render_page_rgb_array, page, paddle_settings.render_dpi
+                )
+                layout_regions = await asyncio.to_thread(
+                    detect_page_layout_sync,
+                    page,
+                    paddle_settings,
+                    pre_rendered=pre_rendered,
+                )
+                # Only trigger full PaddleOCR when page has zero embedded text spans (scanned PDF)
+                if paddle_settings.ocr_scanned_pdf and not (page.get_text("text") or "").strip():
+                    ocr_blocks = await asyncio.to_thread(
+                        extract_scanned_page_ocr_sync,
+                        page,
+                        layout_regions,
+                        paddle_settings,
+                        source_lang=source_lang,
+                        pre_rendered=pre_rendered,
+                    )
+
+            all_slots.extend(
+                _extract_page_slots(
+                    page,
+                    p_idx,
+                    layout_regions=layout_regions,
+                    scanned_ocr_blocks=ocr_blocks,
+                )
+            )
 
         if not all_slots:
             raise DocumentFormatError(
-                "File PDF này không có lớp văn bản gốc (có thể là PDF scan từ ảnh). "
-                "Vui lòng dùng file PDF có văn bản hoặc file Word (.docx)."
+                "Không tìm thấy văn bản nào trong file PDF này (trang trắng hoặc ảnh mờ không thể nhận diện chữ)."
             )
 
         source_segments = [s.text for s in all_slots]
@@ -959,6 +1141,7 @@ async def translate_pdf_bytes(
             source_lang=source_lang,
             target_lang=target_lang,
             mode=mode,
+            internal_model=internal_model,
             tone=tone,
             is_confidential=is_confidential,
             glossary=glossary,
@@ -1014,13 +1197,25 @@ async def translate_pdf_bytes(
         archive = _build_font_archive()
         for p_idx, page_items in slots_by_page.items():
             page = doc[p_idx]
+            has_digital_redactions = False
             for slot, _ in page_items:
-                page.add_redact_annot(slot.redact_rect, fill=False)
-            page.apply_redactions(
-                images=pymupdf.PDF_REDACT_IMAGE_NONE,
-                graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
-            )
+                if slot.bg_fill_rgb is None:
+                    page.add_redact_annot(slot.redact_rect, fill=False)
+                    has_digital_redactions = True
+            if has_digital_redactions:
+                page.apply_redactions(
+                    images=pymupdf.PDF_REDACT_IMAGE_NONE,
+                    graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+                )
             for slot, tr_text in page_items:
+                if slot.bg_fill_rgb is not None:
+                    # Erase scanned raster text smoothly using sampled paper background color
+                    page.draw_rect(
+                        slot.redact_rect,
+                        color=None,
+                        fill=slot.bg_fill_rgb,
+                        width=0,
+                    )
                 _render_slot_onto_page(
                     page,
                     slot,
