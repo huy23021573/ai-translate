@@ -1045,6 +1045,49 @@ html, body {
   overflow: hidden;
 }
 
+.pdf-page-wait {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #64748b;
+  font-size: 0.9rem;
+  background: #f8fafc;
+}
+
+.pdf-page-wait.is-current {
+  color: var(--primary);
+  font-weight: 600;
+  animation: page-wait-pulse 1.4s ease-in-out infinite;
+}
+
+.docx-block.seg-waiting {
+  opacity: 0.35;
+}
+
+@keyframes page-wait-pulse {
+  50% {
+    opacity: 0.45;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pdf-page-wait.is-current {
+    animation: none;
+  }
+}
+
+.live-progress {
+  margin-bottom: 12px;
+}
+
+.live-progress-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
 .pdf-page-label {
   position: absolute;
   top: 8px;

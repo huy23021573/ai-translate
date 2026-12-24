@@ -110,6 +110,12 @@
     cmpZoomLabel: $("cmpZoomLabel"),
     cmpNewFileBtn: $("cmpNewFileBtn"),
     docDownloadLink: $("docDownloadLink"),
+    docWordLink: $("docWordLink"),
+    cmpProgressBox: $("cmpProgressBox"),
+    cmpProgressLabel: $("cmpProgressLabel"),
+    cmpProgressPct: $("cmpProgressPct"),
+    cmpProgressFill: $("cmpProgressFill"),
+    cmpCancelBtn: $("cmpCancelBtn"),
     cmpAlertStack: $("cmpAlertStack"),
     cmpVisualPanes: $("cmpVisualPanes"),
     cmpLeftTitle: $("cmpLeftTitle"),
@@ -129,7 +135,11 @@
     selectedFile: null,
     isDocTranslating: false,
     activeJobId: null,
+    docDownload: null,
+    docWord: null,
     pollTimer: null,
+    docStream: null, // EventSource of the running job
+    liveJobId: null, // Job whose pages are shown while it is still running
     pdfZoom: 100, // percentage: 60..180
     docType: "pdf",
     isSyncingScroll: false,
@@ -442,6 +452,11 @@
 
     if (data.format_warnings && data.format_warnings.length > 0) {
       const hasLeak = data.format_warnings.some((w) => w.startsWith("cjk_leakage:"));
+      const lostNumbers = data.format_warnings.find((w) => w.startsWith("number_mismatch:"));
+      if (lostNumbers) {
+        const list = escapeHtml(lostNumbers.slice("number_mismatch:".length));
+        addAlert("warn", `Hãy đối chiếu lại các con số sau, chưa thấy trong bản dịch: <strong>${list}</strong>`);
+      }
       if (hasLeak) {
         addAlert("warn", "Bản dịch vẫn còn sót một số từ ngôn ngữ gốc, bạn nên kiểm tra lại câu đó.");
       } else {
@@ -742,7 +757,32 @@
     });
   }
 
-  function renderPdfVisualComparison(jobId, pdfPages) {
+  function addPdfPageImage(sheet, jobId, side, pNum) {
+    const img = document.createElement("img");
+    img.className = "pdf-page-img";
+    img.loading = pNum <= 2 ? "eager" : "lazy";
+    img.alt = `${side} page ${pNum}`;
+    img.src = `/v1/translate/document/${encodeURIComponent(jobId)}/page/${side}/${pNum}`;
+    sheet.appendChild(img);
+  }
+
+  function addPdfPageBoxes(sheet, side, boxes) {
+    (boxes || []).forEach((b) => {
+      const rect = side === "original" ? b.orig : b.trans;
+      if (!rect || rect.length < 4) return;
+      const box = document.createElement("div");
+      box.className = "pdf-overlay-box";
+      box.dataset.segId = String(b.index);
+      box.style.left = `${(rect[0] * 100).toFixed(2)}%`;
+      box.style.top = `${(rect[1] * 100).toFixed(2)}%`;
+      box.style.width = `${(rect[2] * 100).toFixed(2)}%`;
+      box.style.height = `${(rect[3] * 100).toFixed(2)}%`;
+      sheet.appendChild(box);
+    });
+  }
+
+  // With `waiting`, translated pages start empty and are filled by `showTranslatedPage`.
+  function renderPdfVisualComparison(jobId, pdfPages, waiting = false) {
     el.cmpLeftViewport.innerHTML = "";
     el.cmpRightViewport.innerHTML = "";
 
@@ -753,6 +793,7 @@
       ["original", "translated"].forEach((side) => {
         const sheet = document.createElement("div");
         sheet.className = "pdf-page-sheet";
+        sheet.dataset.page = String(pNum);
         sheet.style.aspectRatio = ratio;
         sheet.style.width = `${state.pdfZoom}%`;
 
@@ -761,25 +802,14 @@
         badge.textContent = `Trang ${pNum}/${pdfPages.length}`;
         sheet.appendChild(badge);
 
-        const img = document.createElement("img");
-        img.className = "pdf-page-img";
-        img.loading = pNum <= 2 ? "eager" : "lazy";
-        img.alt = `${side} page ${pNum}`;
-        img.src = `/v1/translate/document/${encodeURIComponent(jobId)}/page/${side}/${pNum}`;
-        sheet.appendChild(img);
-
-        (pg.boxes || []).forEach((b) => {
-          const rect = side === "original" ? b.orig : b.trans;
-          if (!rect || rect.length < 4) return;
-          const box = document.createElement("div");
-          box.className = "pdf-overlay-box";
-          box.dataset.segId = String(b.index);
-          box.style.left = `${(rect[0] * 100).toFixed(2)}%`;
-          box.style.top = `${(rect[1] * 100).toFixed(2)}%`;
-          box.style.width = `${(rect[2] * 100).toFixed(2)}%`;
-          box.style.height = `${(rect[3] * 100).toFixed(2)}%`;
-          sheet.appendChild(box);
-        });
+        if (waiting && side === "translated") {
+          const wait = document.createElement("div");
+          wait.className = "pdf-page-wait";
+          sheet.appendChild(wait);
+        } else {
+          addPdfPageImage(sheet, jobId, side, pNum);
+          addPdfPageBoxes(sheet, side, pg.boxes);
+        }
 
         if (side === "original") {
           el.cmpLeftViewport.appendChild(sheet);
@@ -787,6 +817,26 @@
           el.cmpRightViewport.appendChild(sheet);
         }
       });
+    });
+  }
+
+  function showTranslatedPage(jobId, page) {
+    const find = (viewport) =>
+      viewport.querySelector(`.pdf-page-sheet[data-page="${Number(page.page_number)}"]`);
+    const right = find(el.cmpRightViewport);
+    const left = find(el.cmpLeftViewport);
+    const wait = right && right.querySelector(".pdf-page-wait");
+    if (!wait) return; // Already shown
+    wait.remove();
+    addPdfPageImage(right, jobId, "translated", page.page_number);
+    addPdfPageBoxes(right, "translated", page.boxes);
+    if (left) addPdfPageBoxes(left, "original", page.boxes);
+  }
+
+  function labelWaitingPages(currentText, laterText) {
+    el.cmpRightViewport.querySelectorAll(".pdf-page-wait").forEach((wait, idx) => {
+      wait.classList.toggle("is-current", idx === 0 && currentText !== laterText);
+      wait.textContent = idx === 0 ? currentText : laterText;
     });
   }
 
@@ -870,15 +920,125 @@
     el.cmpRightViewport.innerHTML = buildDocxSidePaper(layout, "translated_html");
   }
 
+  async function fetchTranslatedFile(url) {
+    const res = await fetch(url);
+    if (!res.ok) {
+      throw new Error(
+        res.status === 404
+          ? "File đã hết hạn hoặc máy chủ vừa khởi động lại. Vui lòng dịch lại tài liệu."
+          : `Máy chủ trả về lỗi HTTP ${res.status}.`
+      );
+    }
+    return res.blob();
+  }
+
+  // Fetch the file as soon as it is ready so it stays downloadable after the server drops the job.
+  function prepareDocDownload(link, url, filename) {
+    link.href = url;
+    link.setAttribute("download", filename);
+    const entry = { url, filename, blob: null, pending: null };
+    entry.pending = fetchTranslatedFile(url)
+      .then((blob) => { entry.blob = blob; })
+      .catch(() => { /* retried on click */ });
+    return entry;
+  }
+
+  async function downloadTranslatedFile(event, entry) {
+    event.preventDefault();
+    if (!entry) return;
+    try {
+      await entry.pending;
+      if (!entry.blob) entry.blob = await fetchTranslatedFile(entry.url);
+      const objectUrl = URL.createObjectURL(entry.blob);
+      const link = document.createElement("a");
+      link.href = objectUrl;
+      link.download = entry.filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
+    } catch (err) {
+      addAlert(
+        "error",
+        `<strong>Không tải được file:</strong> ${escapeHtml(err.message || String(err))}`,
+        el.cmpAlertStack
+      );
+    }
+  }
+
+  // Open the side-by-side view right away; translated parts are filled in as they arrive.
+  function openLiveComparison(jobId, layout) {
+    if (state.liveJobId === jobId) return; // Reconnected
+    state.liveJobId = jobId;
+    const isPdf = Array.isArray(layout.pdf_pages);
+    state.docType = isPdf ? "pdf" : "docx";
+    state.pdfZoom = 100;
+    el.cmpZoomLabel.textContent = "100%";
+
+    el.docUploadCard.classList.add("hidden");
+    el.docCompareView.classList.remove("hidden");
+    el.cmpVisualPanes.classList.remove("hidden");
+    el.cmpProgressBox.classList.remove("hidden");
+    el.cmpZoomGroup.classList.toggle("hidden", !isPdf);
+    // Nothing to download until the whole file is ready
+    el.docDownloadLink.classList.add("hidden");
+    el.docWordLink.classList.add("hidden");
+    el.cmpNewFileBtn.classList.add("hidden");
+
+    const tgtName = LANG_NAMES[getTargetLang()] || getTargetLang();
+    el.cmpExtBadge.textContent = isPdf ? "PDF" : "DOCX";
+    el.cmpExtBadge.className = `ext-pill ${state.docType}`;
+    el.cmpOrigName.textContent = state.selectedFile ? state.selectedFile.name : "";
+    el.cmpOutName.textContent = tgtName;
+    // A public job may still be locked to the internal server, which is only known at the end
+    el.cmpModeBadge.textContent = "Nội bộ";
+    el.cmpModeBadge.className = "meta-chip private" + (isInternalMode() ? "" : " hidden");
+    el.cmpMetaSub.textContent = "";
+    el.cmpLeftTitle.textContent = "Bản gốc";
+    el.cmpRightTitle.textContent = `Bản dịch (${tgtName})`;
+    el.cmpPageCountHint.textContent = isPdf ? `${layout.pdf_pages.length} trang` : "";
+    el.cmpAlertStack.innerHTML = "";
+
+    if (isPdf) {
+      renderPdfVisualComparison(jobId, layout.pdf_pages, true);
+      labelWaitingPages("Đang dịch trang này...", "Chờ dịch");
+    } else {
+      renderDocxVisualComparison(layout.docx_layout || []);
+      el.cmpRightViewport
+        .querySelectorAll(".docx-block[data-seg-id]")
+        .forEach((node) => node.classList.add("seg-waiting"));
+    }
+    el.cmpLeftViewport.scrollTop = 0;
+    el.cmpRightViewport.scrollTop = 0;
+  }
+
+  function showTranslatedSegments(items) {
+    items.forEach((item) => {
+      const node = el.cmpRightViewport.querySelector(
+        `.docx-block[data-seg-id="${Number(item.index)}"]`
+      );
+      if (!node) return;
+      node.innerHTML = item.html;
+      node.classList.remove("seg-waiting");
+    });
+  }
+
   async function openDocumentComparison(job) {
+    // The pages are already on screen: only the header, downloads and notices are missing
+    const isLive = state.liveJobId === job.job_id;
     const res = await fetch(`/v1/translate/document/${encodeURIComponent(job.job_id)}/comparison`);
     if (!res.ok) {
       throw new Error(`Không tải được dữ liệu đối chiếu (HTTP ${res.status})`);
     }
     const cmp = await res.json();
     state.docType = cmp.doc_type;
-    state.pdfZoom = 100;
-    el.cmpZoomLabel.textContent = "100%";
+    if (!isLive) {
+      state.pdfZoom = 100;
+      el.cmpZoomLabel.textContent = "100%";
+    }
+    el.cmpProgressBox.classList.add("hidden");
+    el.docDownloadLink.classList.remove("hidden");
+    el.cmpNewFileBtn.classList.remove("hidden");
 
     // Update top header bar (NO auto-download!)
     el.docUploadCard.classList.add("hidden");
@@ -903,15 +1063,24 @@
     const segCount = (cmp.items || []).length;
     const timeSec = ((job.latency_ms || 0) / 1000).toFixed(1);
     const pagePart = cmp.page_count ? `${cmp.page_count} trang • ` : "";
-    el.cmpMetaSub.textContent = `${srcName} → ${tgtName} • ${pagePart}${segCount} khối văn bản • ${timeSec}s`;
+    el.cmpMetaSub.textContent = `${srcName} → ${tgtName} • ${pagePart}${segCount} khối văn bản • ${timeSec}s${job.academic ? " • Văn phong học thuật" : ""}`;
 
     el.cmpLeftTitle.textContent = `Bản gốc (${srcName})`;
     el.cmpRightTitle.textContent = `Bản dịch (${tgtName})`;
     el.cmpPageCountHint.textContent = cmp.page_count ? `${cmp.page_count} trang` : `${segCount} đoạn`;
 
+    const outName = cmp.output_filename || "translated";
     const downloadUrl = `/v1/translate/document/${encodeURIComponent(job.job_id)}/download`;
-    el.docDownloadLink.href = downloadUrl;
-    el.docDownloadLink.setAttribute("download", cmp.output_filename || "translated");
+    state.docDownload = prepareDocDownload(el.docDownloadLink, downloadUrl, outName);
+    const isPdf = cmp.doc_type === "pdf";
+    el.docWordLink.classList.toggle("hidden", !isPdf);
+    state.docWord = isPdf
+      ? prepareDocDownload(
+          el.docWordLink,
+          `${downloadUrl}?format=word`,
+          outName.replace(/\.pdf$/i, "") + ".word.docx"
+        )
+      : null;
 
     // Alerts (mismatch / PII / fallback)
     el.cmpAlertStack.innerHTML = "";
@@ -934,18 +1103,40 @@
     }
 
     if (cmp.doc_type === "pdf") {
-      renderPdfVisualComparison(job.job_id, cmp.pdf_pages || []);
+      if (isLive) {
+        (cmp.pdf_pages || []).forEach((page) => showTranslatedPage(job.job_id, page));
+      } else {
+        renderPdfVisualComparison(job.job_id, cmp.pdf_pages || []);
+      }
+    } else if (isLive) {
+      const top = el.cmpRightViewport.scrollTop;
+      renderDocxVisualComparison(cmp.docx_layout || []);
+      el.cmpRightViewport.scrollTop = top;
+      el.cmpLeftViewport.scrollTop = top;
     } else {
       renderDocxVisualComparison(cmp.docx_layout || []);
     }
   }
 
-  // --- Document Upload & Polling Workflow ---
+  // --- Document Upload & Live Translation Workflow ---
   function clearDocPolling() {
     if (state.pollTimer) {
       clearTimeout(state.pollTimer);
       state.pollTimer = null;
     }
+    if (state.docStream) {
+      state.docStream.close();
+      state.docStream = null;
+    }
+  }
+
+  function closeLiveComparison() {
+    state.liveJobId = null;
+    el.cmpProgressBox.classList.add("hidden");
+    el.docDownloadLink.classList.remove("hidden");
+    el.cmpNewFileBtn.classList.remove("hidden");
+    el.docCompareView.classList.add("hidden");
+    el.docUploadCard.classList.remove("hidden");
   }
 
   function setDocBusy(busy) {
@@ -993,8 +1184,11 @@
 
   function resetDocumentSelection() {
     clearDocPolling();
+    closeLiveComparison();
     state.selectedFile = null;
     state.activeJobId = null;
+    state.docDownload = null;
+    state.docWord = null;
     el.docFileInput.value = "";
     el.docAlertStack.innerHTML = "";
     el.cmpAlertStack.innerHTML = "";
@@ -1016,7 +1210,9 @@
     if (job.status === "extracting") {
       el.docProgressLabel.textContent = "Đang phân tích cấu trúc & bố cục tài liệu...";
     } else if (job.status === "translating") {
-      if (job.total_segments > 0) {
+      if (job.page_count > 0) {
+        el.docProgressLabel.textContent = `Đã dịch ${job.pages_done}/${job.page_count} trang (${job.done_segments} khối văn bản) — xem được ngay các trang đã xong`;
+      } else if (job.total_segments > 0) {
         el.docProgressLabel.textContent = `Đang dịch các khối văn bản (${job.done_segments}/${job.total_segments})...`;
       } else {
         el.docProgressLabel.textContent = "Đang dịch nội dung tài liệu...";
@@ -1026,6 +1222,88 @@
     } else if (job.status === "completed") {
       el.docProgressLabel.textContent = "Đang mở giao diện đối chiếu...";
     }
+    el.cmpProgressPct.textContent = el.docProgressPct.textContent;
+    el.cmpProgressFill.style.width = el.docProgressFill.style.width;
+    el.cmpProgressLabel.textContent = el.docProgressLabel.textContent;
+  }
+
+  function showDocFailure(jobId, messageHtml) {
+    clearDocPolling();
+    setDocBusy(false);
+    el.docProgressBox.classList.add("hidden");
+    const hasFinishedParts =
+      state.liveJobId === jobId &&
+      el.cmpRightViewport.querySelector('.pdf-page-img, .docx-block[data-seg-id]:not(.seg-waiting)');
+    if (!hasFinishedParts) {
+      closeLiveComparison();
+      addAlert("error", messageHtml, el.docAlertStack);
+      return;
+    }
+    // Keep what is already translated on screen
+    el.cmpProgressBox.classList.add("hidden");
+    el.cmpNewFileBtn.classList.remove("hidden");
+    labelWaitingPages("Chưa dịch", "Chưa dịch");
+    addAlert("error", `${messageHtml} Các phần đã dịch xong vẫn được giữ lại bên dưới.`, el.cmpAlertStack);
+  }
+
+  // Update the screen for the current job state. Returns true when the job is over.
+  async function applyDocJobStatus(job) {
+    updateDocProgressUI(job);
+    if (job.status === "completed") {
+      clearDocPolling();
+      setDocBusy(false);
+      el.docProgressBox.classList.add("hidden");
+      await openDocumentComparison(job);
+      return true;
+    }
+    if (job.status === "failed") {
+      showDocFailure(
+        job.job_id,
+        `<strong>Không thể dịch tài liệu:</strong> ${escapeHtml(job.error || "Lỗi không xác định.")}`
+      );
+      return true;
+    }
+    if (job.status === "cancelled") {
+      clearDocPolling();
+      setDocBusy(false);
+      el.docProgressBox.classList.add("hidden");
+      closeLiveComparison();
+      addAlert("warn", "Đã hủy dịch tài liệu.", el.docAlertStack);
+      return true;
+    }
+    return false;
+  }
+
+  // Server-Sent Events: each finished page is shown at once instead of waiting for the whole file.
+  function watchDocumentJob(jobId) {
+    if (!window.EventSource) {
+      pollDocumentJob(jobId);
+      return;
+    }
+    const stream = new EventSource(`/v1/translate/document/${encodeURIComponent(jobId)}/events`);
+    state.docStream = stream;
+    const on = (name, handler) =>
+      stream.addEventListener(name, (event) => {
+        if (state.activeJobId === jobId) handler(JSON.parse(event.data));
+      });
+    on("layout", (layout) => openLiveComparison(jobId, layout));
+    on("page", (page) => {
+      showTranslatedPage(jobId, page);
+      labelWaitingPages("Đang dịch trang này...", "Chờ dịch");
+    });
+    on("segments", (data) => showTranslatedSegments(data.items || []));
+    on("status", (job) => {
+      applyDocJobStatus(job).catch((err) =>
+        showDocFailure(jobId, `<strong>Lỗi kết nối:</strong> ${escapeHtml(err.message || String(err))}`)
+      );
+    });
+    stream.onerror = () => {
+      // The browser reconnects by itself; a closed stream means the server refused it
+      if (stream.readyState === EventSource.CLOSED && state.docStream === stream) {
+        state.docStream = null;
+        pollDocumentJob(jobId);
+      }
+    };
   }
 
   async function pollDocumentJob(jobId) {
@@ -1036,34 +1314,10 @@
         throw new Error(`Không kiểm tra được trạng thái (HTTP ${res.status})`);
       }
       const job = await res.json();
-      updateDocProgressUI(job);
-
-      if (job.status === "completed") {
-        setDocBusy(false);
-        el.docProgressBox.classList.add("hidden");
-        await openDocumentComparison(job);
-        return;
-      }
-
-      if (job.status === "failed") {
-        setDocBusy(false);
-        el.docProgressBox.classList.add("hidden");
-        addAlert("error", `<strong>Không thể dịch tài liệu:</strong> ${escapeHtml(job.error || "Lỗi không xác định.")}`, el.docAlertStack);
-        return;
-      }
-
-      if (job.status === "cancelled") {
-        setDocBusy(false);
-        el.docProgressBox.classList.add("hidden");
-        addAlert("warn", "Đã hủy dịch tài liệu.", el.docAlertStack);
-        return;
-      }
-
+      if (await applyDocJobStatus(job)) return;
       state.pollTimer = setTimeout(() => pollDocumentJob(jobId), 450);
     } catch (err) {
-      setDocBusy(false);
-      el.docProgressBox.classList.add("hidden");
-      addAlert("error", `<strong>Lỗi kết nối:</strong> ${escapeHtml(err.message || String(err))}`, el.docAlertStack);
+      showDocFailure(jobId, `<strong>Lỗi kết nối:</strong> ${escapeHtml(err.message || String(err))}`);
     }
   }
 
@@ -1071,9 +1325,8 @@
     if (!state.selectedFile || state.isDocTranslating) return;
     clearDocPolling();
 
-    // Switch back to progress card while translating
-    el.docCompareView.classList.add("hidden");
-    el.docUploadCard.classList.remove("hidden");
+    // Progress card until the page layout is known
+    closeLiveComparison();
     el.docDropzone.classList.add("hidden");
     el.docActiveView.classList.remove("hidden");
 
@@ -1115,7 +1368,7 @@
       const job = await res.json();
       state.activeJobId = job.job_id;
       updateDocProgressUI(job);
-      state.pollTimer = setTimeout(() => pollDocumentJob(job.job_id), 350);
+      watchDocumentJob(job.job_id);
     } catch (err) {
       setDocBusy(false);
       el.docProgressBox.classList.add("hidden");
@@ -1129,6 +1382,7 @@
     state.activeJobId = null;
     setDocBusy(false);
     el.docProgressBox.classList.add("hidden");
+    closeLiveComparison();
     addAlert("warn", "Đã hủy dịch tài liệu.", el.docAlertStack);
     if (jobId) {
       try {
@@ -1294,6 +1548,7 @@
   el.docRemoveBtn.addEventListener("click", resetDocumentSelection);
   el.docTranslateBtn.addEventListener("click", runDocumentTranslation);
   el.docCancelBtn.addEventListener("click", cancelActiveDocumentJob);
+  el.cmpCancelBtn.addEventListener("click", cancelActiveDocumentJob);
 
   el.cmpZoomOutBtn.addEventListener("click", () => {
     state.pdfZoom = Math.max(60, state.pdfZoom - 20);
@@ -1303,6 +1558,8 @@
     state.pdfZoom = Math.min(180, state.pdfZoom + 20);
     applyPdfZoom();
   });
+  el.docDownloadLink.addEventListener("click", (e) => downloadTranslatedFile(e, state.docDownload));
+  el.docWordLink.addEventListener("click", (e) => downloadTranslatedFile(e, state.docWord));
   el.cmpNewFileBtn.addEventListener("click", () => {
     resetDocumentSelection();
     el.docFileInput.click();

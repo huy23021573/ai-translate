@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AI Translate — Dịch Văn Bản & Tài Liệu</title>
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261224" />
 </head>
 <body>
   <div class="app-shell">
@@ -80,6 +80,7 @@
               <option value="Trang trọng, chuyên nghiệp, phù hợp email công sở và báo cáo">Trang trọng</option>
               <option value="Thân mật, tự nhiên như giao tiếp đồng nghiệp hoặc hội thoại đời thường">Thân mật</option>
               <option value="Chính xác, súc tích theo văn phong tài liệu kỹ thuật phần mềm (IT)">Kỹ thuật</option>
+              <option value="academic">Học thuật (bài báo)</option>
               <option value="custom">Tùy chỉnh...</option>
             </select>
           </label>
@@ -302,9 +303,26 @@
               <button type="button" id="cmpNewFileBtn" class="pill-btn">
                 File khác
               </button>
+              <a id="docWordLink" class="pill-btn download-link hidden" href="#" download title="File Word có các trang giống hệt bản xem ở đây (dạng ảnh, không sửa chữ được)">
+                Bản cho Word
+              </a>
               <a id="docDownloadLink" class="primary-btn download-link" href="#" download>
                 Tải xuống bản dịch
               </a>
+            </div>
+          </div>
+
+          <!-- Shown while later pages are still being translated -->
+          <div id="cmpProgressBox" class="doc-progress-box live-progress hidden" role="status">
+            <div class="doc-progress-header">
+              <span id="cmpProgressLabel">Đang dịch...</span>
+              <span id="cmpProgressPct">0%</span>
+            </div>
+            <div class="live-progress-row">
+              <div class="progress-track">
+                <div id="cmpProgressFill" class="progress-fill" style="width: 0%"></div>
+              </div>
+              <button type="button" id="cmpCancelBtn" class="mini-btn">Hủy</button>
             </div>
           </div>
 
@@ -350,6 +368,6 @@
     <div id="historyList" class="history-list"></div>
   </aside>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=20261224"></script>
 </body>
 </html>
