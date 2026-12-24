@@ -47,6 +47,10 @@ class TranslateRequest(BaseModel):
         default_factory=list,
         description="Terms that must be kept verbatim in the output.",
     )
+    document_context: str | None = Field(
+        default=None,
+        description="Set when `text` is one segment of a document: context only, never translated.",
+    )
     skip_cache: bool = Field(
         default=False,
         description="Bypass Translation Memory lookup when true.",
@@ -127,5 +131,9 @@ class DocumentJobResponse(BaseModel):
     provider_used: str = ""
     model_used: str = ""
     fallback_triggered: bool = False
+    academic: bool = False
+    doc_type: Literal["pdf", "docx"] = "docx"
+    page_count: int = 0
+    pages_done: int = 0
     latency_ms: float = 0.0
     error: str | None = None

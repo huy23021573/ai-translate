@@ -40,6 +40,10 @@ _VI_WORD_LEAK_RE = re.compile(
     r"\b[^\W\d_]*[ăđơưĂĐƠƯ\u1EA0-\u1EF9\u0128\u0129\u0168\u0169][^\W\d_]*\b"
 )
 _CODE_AND_URL_RE = re.compile(r"```[\s\S]*?```|`[^`\n]+`|https?://[^\s<>)\]]+")
+_KEPT_NAME_RE = re.compile(
+    r"[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF々]+"
+    r"(?:[ \u3000][\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF々]+)?\s*\[cần kiểm tra\]"
+)
 
 
 def clean_translation_output(translated: str, *, source_text: str) -> str:
@@ -73,6 +77,8 @@ def clean_translation_output(translated: str, *, source_text: str) -> str:
 
 def _scrub_protected_and_allowed(text: str, allowed_terms: Iterable[str]) -> str:
     scrubbed = _CODE_AND_URL_RE.sub(" ", text)
+    # Names deliberately kept in the original script because their reading is unknown
+    scrubbed = _KEPT_NAME_RE.sub(" ", scrubbed)
     for term in sorted(
         {t.strip() for t in allowed_terms if t and t.strip()}, key=len, reverse=True
     ):
@@ -154,6 +160,57 @@ def build_leak_retry_note(leaked_segments: list[str], *, target_lang: str = "vi"
         f"Câu trong thẻ <source_text> bị sót các từ ngôn ngữ nguồn chưa dịch: {joined}. "
         f"Hãy CHỈ thay thế/dịch các cụm bị sót đó sang {target_label} tự nhiên cho mượt câu, "
         f"giữ nguyên phần đã dịch đúng và định dạng. TUYỆT ĐỐI không để sót từ ngôn ngữ gốc."
+    )
+
+
+def find_untranslated_lines(
+    source_text: str, translated_text: str, *, allowed_terms: Iterable[str] = ()
+) -> list[str]:
+    """Return source lines of ordinary prose that appear unchanged in the translation."""
+    terms = list(allowed_terms)
+    output_lines = {" ".join(ln.split()) for ln in translated_text.splitlines()}
+    source_prose = re.sub(r"```[\s\S]*?```", " ", source_text)
+    unchanged: list[str] = []
+    for raw_line in source_prose.splitlines():
+        line = " ".join(raw_line.split())
+        if not line or line not in output_lines:
+            continue
+        scrubbed = _scrub_protected_and_allowed(line, terms)
+        # Lowercase words separate prose from names, titles and product lists.
+        if len(re.findall(r"\b[^\W\d_A-Z][^\W\d_]+\b", scrubbed)) >= 4:
+            unchanged.append(line)
+    return unchanged
+
+
+def looks_truncated(source_text: str, translated_text: str, *, target_lang: str) -> bool:
+    """Detect output far too short to contain all of the source (safe for `vi`/`en` targets)."""
+    source_len = len(source_text.strip())
+    if target_lang not in {"vi", "en"} or source_len < 120:
+        return False
+    return len(translated_text.strip()) < source_len * 0.4
+
+
+_VARIABLE_RE = re.compile(r"\{\{[^{}]+\}\}")
+_LATEX_RE = re.compile(r"\$[^$\n]*[\\_^][^$\n]*\$|\\(?:tau|in|theta|alpha|beta|hat|frac|text)\b")
+
+
+def has_broken_formulas(source_text: str, translated_text: str) -> bool:
+    """True when `{{...}}` tokens were lost or repeated, or LaTeX code was made up."""
+    if sorted(_VARIABLE_RE.findall(source_text)) != sorted(_VARIABLE_RE.findall(translated_text)):
+        return True
+    return bool(_LATEX_RE.search(translated_text)) and not _LATEX_RE.search(source_text)
+
+
+def build_fidelity_retry_note(target_lang: str, lost_numbers: Iterable[str] = ()) -> str:
+    from app.prompts.translation_prompt import LANG_LABELS
+
+    label = LANG_LABELS.get(target_lang, target_lang)
+    numbers = ", ".join(lost_numbers)
+    number_note = f" Các con số sau phải xuất hiện chính xác: {numbers}." if numbers else ""
+    return (
+        "Bản dịch trước bị thiếu nội dung hoặc còn câu chưa dịch. "
+        f"Hãy dịch lại ĐẦY ĐỦ từng câu, từng dòng sang {label}, không lược bỏ, không tóm tắt."
+        + number_note
     )
 
 

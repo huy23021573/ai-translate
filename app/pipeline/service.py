@@ -11,26 +11,43 @@ Steps:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 import uuid
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from typing import Any
 
 from app.core.config import Settings
 from app.core.observability import MetricsCollector, log_translation_event
 from app.models.schemas import DetectedLang, TranslateRequest, TranslateResponse
+from app.pipeline.academic import (
+    ACADEMIC_CJK_CHUNK_CHARS,
+    find_cjk_reference_titles,
+    gloss_first_grounding,
+    is_academic,
+    missing_numbers,
+    split_reference_sections,
+    vietnamese_number_style,
+    with_academic_terms,
+)
 from app.pipeline.cache import CachedTranslation, TranslationCache, build_cache_key
-from app.pipeline.chunker import smart_chunk_text
+from app.pipeline.chunker import TextChunk
 from app.pipeline.glossary import Glossary, GlossaryMatch, filter_safe_default_dnt
-from app.pipeline.lang_detect import detect_language_with_mismatch
+from app.pipeline.lang_detect import resolve_segment_language, resolve_source_language
+from app.pipeline.lang_runs import plan_chunks
 from app.prompts.translation_prompt import is_translategemma_model
 from app.pipeline.postprocess import (
+    build_fidelity_retry_note,
     build_leak_retry_note,
     check_format_integrity,
     clean_translation_output,
     find_leaked_source_segments,
     find_sentences_with_leaks,
+    find_untranslated_lines,
+    has_broken_formulas,
+    looks_truncated,
     replace_leaked_segment_cleanly,
 )
 from app.providers.base import (
@@ -41,8 +58,6 @@ from app.providers.base import (
     TranslationProvider,
 )
 from app.routing.router import RoutingDecision, TranslationRouter
-
-_CJK_LANGS = {"ja", "ko", "zh-CN", "zh-TW"}
 
 
 def _format_sse(event: str, payload: dict[str, Any]) -> str:
@@ -70,7 +85,7 @@ class TranslationService:
     def _prepare_context(
         self, request: TranslateRequest
     ) -> tuple[DetectedLang, DetectedLang, bool, str, Glossary, Any, RoutingDecision]:
-        detected_lang, actual_lang, lang_mismatch = detect_language_with_mismatch(
+        detected_lang, actual_lang, lang_mismatch = resolve_source_language(
             request.text, request.source_lang
         )
         effective_tone = (request.tone or "").strip() or self.settings.default_tone
@@ -79,6 +94,9 @@ class TranslationService:
             self.base_glossary
             if request.target_lang == "vi"
             else Glossary(terms={}, do_not_translate=self.base_glossary.do_not_translate)
+        )
+        effective_base = with_academic_terms(
+            effective_base, request.tone, request.target_lang
         )
         merged_glossary = effective_base.merge(
             extra_terms=request.glossary,
@@ -100,16 +118,164 @@ class TranslationService:
             decision,
         )
 
-    def _chunk_limit_for(
-        self, detected_lang: str, actual_lang: str, target_lang: str
-    ) -> int:
-        if (
-            detected_lang in _CJK_LANGS
-            or actual_lang in _CJK_LANGS
-            or target_lang in _CJK_LANGS
+    def resolve_internal_model(self, requested: str | None, tone: str | None) -> str | None:
+        """Academic rules need an instruction-following model; TranslateGemma takes no rules."""
+        cleaned = (requested or "").strip()
+        if cleaned or not is_academic(tone):
+            return cleaned or None
+        provider = self.router.providers.get("internal_llm")
+        models = getattr(provider, "available_models", None) or []
+        return next((m for m in models if not is_translategemma_model(m)), None)
+
+    async def translate_reference_titles(
+        self, text: str, request: TranslateRequest, *, is_private: bool
+    ) -> str:
+        """Keep a reference list verbatim, adding `[translation]` after each CJK title."""
+        titles = list(dict.fromkeys(find_cjk_reference_titles(text)))
+        limit = asyncio.Semaphore(4)
+
+        async def _one(title: str) -> str:
+            async with limit:
+                try:
+                    response = await self.translate(
+                        request.model_copy(
+                            update={
+                                "text": title,
+                                "source_lang": "auto",
+                                "mode": "internal" if is_private else "public",
+                                "is_confidential": is_private,
+                                "document_context": "",
+                            }
+                        )
+                    )
+                except AllProvidersFailedError:
+                    return ""
+                return " ".join(response.translated_text.split())
+
+        for title, translated in zip(titles, await asyncio.gather(*map(_one, titles))):
+            if translated:
+                text = text.replace(title, f"{title} [{translated}]", 1)
+        return text
+
+    @staticmethod
+    def _finalize_text(text: str, request: TranslateRequest) -> str:
+        # Document segments are glossed once per document by the batch translator
+        if request.document_context is None and is_academic(request.tone, request.target_lang):
+            parts = [
+                part if is_ref else vietnamese_number_style(part)
+                for is_ref, part in split_reference_sections(text)
+            ]
+            return "".join(gloss_first_grounding(parts))
+        return text
+
+    def _plan_chunks(
+        self, request: TranslateRequest, detected_lang: DetectedLang, *, is_private: bool
+    ) -> tuple[list[TextChunk], str]:
+        """Return language-aware chunks and the source language to use for leak checks."""
+        chunking = self.settings.chunking
+        academic = is_academic(request.tone, request.target_lang)
+        max_chars_cjk = chunking.max_chars_cjk
+        if academic and not is_private:
+            max_chars_cjk = max(max_chars_cjk, ACADEMIC_CJK_CHUNK_CHARS)
+
+        chunks: list[TextChunk] = []
+        gap = ""
+        sections = (
+            split_reference_sections(request.text) if academic else [(False, request.text)]
+        )
+        for is_reference, section in sections:
+            body = section.strip()
+            if not body:
+                gap += section
+                continue
+            if is_reference:
+                planned = [
+                    TextChunk(
+                        index=0, text=body, lang=detected_lang,
+                        is_passthrough=True, is_reference=True,
+                    )
+                ]
+            else:
+                planned = plan_chunks(
+                    body,
+                    dominant=detected_lang,
+                    target_lang=request.target_lang,
+                    max_chars=chunking.max_chars,
+                    max_chars_cjk=max_chars_cjk,
+                    context_sentences=chunking.context_sentences,
+                )
+            if chunks:
+                planned[0].separator = gap + section[: len(section) - len(section.lstrip())]
+            gap = section[len(section.rstrip()) :]
+            chunks.extend(planned)
+        for index, chunk in enumerate(chunks):
+            chunk.index = index
+        if chunks and request.document_context and not chunks[0].previous_context:
+            chunks[0].previous_context = request.document_context
+        leak_lang = detected_lang
+        if leak_lang == request.target_lang:
+            leak_lang = next(
+                (c.lang for c in chunks if c.lang != request.target_lang), leak_lang
+            )
+        return chunks, leak_lang
+
+    async def _maybe_retry_unfaithful(
+        self,
+        *,
+        cleaned_translation: str,
+        base_request: ProviderRequest,
+        decision: RoutingDecision,
+        provider: TranslationProvider,
+        allowed_terms: list[str],
+    ) -> tuple[str, int, int]:
+        """Retry once when prose was left untranslated or a large part is missing."""
+        if base_request.source_lang == base_request.target_lang or (
+            decision.is_private and not provider.is_internal
         ):
-            return self.settings.chunking.max_chars_cjk
-        return self.settings.chunking.max_chars
+            return cleaned_translation, 0, 0
+
+        academic = is_academic(base_request.tone, base_request.target_lang)
+
+        def _lost_numbers(candidate: str) -> list[str]:
+            return missing_numbers(base_request.text, candidate) if academic else []
+
+        def _problems(candidate: str) -> int:
+            return int(has_broken_formulas(base_request.text, candidate)) + len(
+                _lost_numbers(candidate)
+            ) + len(
+                find_untranslated_lines(
+                    base_request.text, candidate, allowed_terms=allowed_terms
+                )
+            ) + int(
+                looks_truncated(
+                    base_request.text, candidate, target_lang=base_request.target_lang
+                )
+            )
+
+        before = _problems(cleaned_translation)
+        if not before:
+            return cleaned_translation, 0, 0
+        try:
+            result = await provider.translate(
+                replace(
+                    base_request,
+                    retry_note=build_fidelity_retry_note(
+                        base_request.target_lang, _lost_numbers(cleaned_translation)
+                    ),
+                    temperature_override=0.3,
+                )
+            )
+        except Exception:
+            return cleaned_translation, 0, 0
+        retried = clean_translation_output(
+            result.translated_text, source_text=base_request.text
+        )
+        better = bool(retried) and _problems(retried) < before
+        return (
+            retried if better else cleaned_translation,
+            result.input_tokens,
+            result.output_tokens,
+        )
 
     @staticmethod
     def _resolve_active_model_name(
@@ -261,7 +427,7 @@ class TranslationService:
             for seg in remaining_leaks:
                 phrase_req = ProviderRequest(
                     text=seg,
-                    source_lang=base_request.source_lang,
+                    source_lang=resolve_segment_language(seg, base_request.source_lang),
                     target_lang=base_request.target_lang,
                     tone=base_request.tone,
                     glossary_section=base_request.glossary_section,
@@ -302,6 +468,21 @@ class TranslationService:
         return updated, repaired_any, extra_in, extra_out
 
     @staticmethod
+    def _is_incomplete(
+        chunks: list[TextChunk],
+        final_text: str,
+        request: TranslateRequest,
+        allowed_terms: list[str],
+    ) -> bool:
+        translated_sources = [
+            c.text for c in chunks if not c.is_passthrough and c.lang != request.target_lang
+        ]
+        return any(
+            find_untranslated_lines(src, final_text, allowed_terms=allowed_terms)
+            for src in translated_sources
+        ) or looks_truncated(request.text, final_text, target_lang=request.target_lang)
+
+    @staticmethod
     def _allowed_cjk_terms(glossary: Glossary) -> list[str]:
         return list(glossary.do_not_translate) + list(glossary.terms.values())
 
@@ -318,6 +499,14 @@ class TranslationService:
             glossary_match,
             decision,
         ) = self._prepare_context(request)
+        if decision.is_private:
+            request = request.model_copy(
+                update={
+                    "internal_model": self.resolve_internal_model(
+                        request.internal_model, request.tone
+                    )
+                }
+            )
 
         model_hint = (request.internal_model or "").strip() if decision.is_private else ""
         cache_key = build_cache_key(
@@ -366,7 +555,7 @@ class TranslationService:
                 )
                 return TranslateResponse(
                     request_id=request_id,
-                    translated_text=cached.translated_text,
+                    translated_text=self._finalize_text(cached.translated_text, request),
                     source_lang_requested=request.source_lang,
                     detected_lang=detected_lang,
                     actual_detected_lang=actual_lang,
@@ -390,13 +579,8 @@ class TranslationService:
                 )
 
         # Step 3: Smart Chunking & Format Preservation (smaller chunk size for CJK)
-        max_chars = self._chunk_limit_for(
-            detected_lang, actual_lang, request.target_lang
-        )
-        chunks = smart_chunk_text(
-            request.text,
-            max_chars=max_chars,
-            context_sentences=self.settings.chunking.context_sentences,
+        chunks, leak_lang = self._plan_chunks(
+            request, detected_lang, is_private=decision.is_private
         )
         allowed_cjk_terms = self._allowed_cjk_terms(merged_glossary)
 
@@ -406,13 +590,20 @@ class TranslationService:
         fallback_triggered_any = False
         fallback_from: str | None = None
         cjk_repaired_any = False
-        last_provider_used = ""
+        last_provider_used = "passthrough"
         last_model_used = ""
 
         try:
             for chunk in chunks:
-                if chunk.is_code_only:
-                    translated_chunks.append(chunk.text)
+                translated_chunks.append(chunk.separator)
+                if chunk.is_passthrough:
+                    translated_chunks.append(
+                        await self.translate_reference_titles(
+                            chunk.text, request, is_private=decision.is_private
+                        )
+                        if chunk.is_reference
+                        else chunk.text
+                    )
                     continue
 
                 chunk_glossary = merged_glossary.filter_for_text(chunk.text)
@@ -421,7 +612,7 @@ class TranslationService:
                 )
                 provider_req = ProviderRequest(
                     text=chunk.text,
-                    source_lang=detected_lang,
+                    source_lang=chunk.lang,
                     target_lang=request.target_lang,
                     tone=effective_tone,
                     glossary_section=chunk_glossary.format_prompt_section(),
@@ -442,6 +633,16 @@ class TranslationService:
                 )
                 total_input_tokens += result.input_tokens
                 total_output_tokens += result.output_tokens
+
+                cleaned_chunk, extra_in, extra_out = await self._maybe_retry_unfaithful(
+                    cleaned_translation=cleaned_chunk,
+                    base_request=provider_req,
+                    decision=decision,
+                    provider=used_provider,
+                    allowed_terms=allowed_cjk_terms,
+                )
+                total_input_tokens += extra_in
+                total_output_tokens += extra_out
 
                 # Auto-detect & auto-retry if CJK characters leaked into Vietnamese output
                 cleaned_chunk, repaired, extra_in, extra_out = (
@@ -483,19 +684,32 @@ class TranslationService:
             )
             raise
 
-        final_text = "\n\n".join(translated_chunks)
+        final_text = "".join(translated_chunks)
         format_warnings = check_format_integrity(request.text, final_text)
+        is_paper = is_academic(request.tone, request.target_lang)
+        lost_numbers = missing_numbers(request.text, final_text) if is_paper else []
+        if lost_numbers:
+            format_warnings.append(f"number_mismatch:{', '.join(lost_numbers[:8])}")
+        # Reference lists legitimately keep their original script
+        checked_text = (
+            "".join(part for is_ref, part in split_reference_sections(final_text) if not is_ref)
+            if is_paper
+            else final_text
+        )
         remaining_leaks = find_leaked_source_segments(
-            final_text,
-            source_lang=detected_lang,
+            checked_text,
+            source_lang=leak_lang,
             target_lang=request.target_lang,
             allowed_terms=allowed_cjk_terms,
         )
         if remaining_leaks:
             format_warnings.append(f"cjk_leakage:{','.join(remaining_leaks[:5])}")
+        incomplete = self._is_incomplete(chunks, final_text, request, allowed_cjk_terms)
+        if incomplete:
+            format_warnings.append("untranslated_or_missing_text")
 
         # Only cache clean translations without lingering script leakage
-        if final_text and last_provider_used and not remaining_leaks:
+        if final_text and last_provider_used and not remaining_leaks and not incomplete and not lost_numbers:
             await self.cache.set(
                 cache_key,
                 CachedTranslation(
@@ -543,7 +757,7 @@ class TranslationService:
 
         return TranslateResponse(
             request_id=request_id,
-            translated_text=final_text,
+            translated_text=self._finalize_text(final_text, request),
             source_lang_requested=request.source_lang,
             detected_lang=detected_lang,
             actual_detected_lang=actual_lang,
@@ -581,6 +795,14 @@ class TranslationService:
             glossary_match,
             decision,
         ) = self._prepare_context(request)
+        if decision.is_private:
+            request = request.model_copy(
+                update={
+                    "internal_model": self.resolve_internal_model(
+                        request.internal_model, request.tone
+                    )
+                }
+            )
 
         model_hint = (request.internal_model or "").strip() if decision.is_private else ""
         cache_key = build_cache_key(
@@ -618,7 +840,7 @@ class TranslationService:
                         "glossary_terms_applied": glossary_match.matched_keys,
                     },
                 )
-                yield _format_sse("delta", {"chunk_index": 0, "text": cached.translated_text})
+                yield _format_sse("delta", {"chunk_index": 0, "text": self._finalize_text(cached.translated_text, request)})
                 yield _format_sse(
                     "chunk_done",
                     {
@@ -631,7 +853,7 @@ class TranslationService:
                     "done",
                     {
                         "request_id": request_id,
-                        "translated_text": cached.translated_text,
+                        "translated_text": self._finalize_text(cached.translated_text, request),
                         "provider_used": cached.provider_used,
                         "model_used": cached.model_used,
                         "cache_hit": True,
@@ -672,13 +894,8 @@ class TranslationService:
             )
             return
 
-        max_chars = self._chunk_limit_for(
-            detected_lang, actual_lang, request.target_lang
-        )
-        chunks = smart_chunk_text(
-            request.text,
-            max_chars=max_chars,
-            context_sentences=self.settings.chunking.context_sentences,
+        chunks, leak_lang = self._plan_chunks(
+            request, detected_lang, is_private=decision.is_private
         )
         allowed_cjk_terms = self._allowed_cjk_terms(merged_glossary)
 
@@ -715,12 +932,22 @@ class TranslationService:
         last_model_used = primary_model_name
 
         for chunk in chunks:
-            if chunk.index > 0:
-                yield _format_sse("delta", {"chunk_index": chunk.index, "text": "\n\n"})
+            if chunk.separator:
+                assembled_chunks.append(chunk.separator)
+                yield _format_sse(
+                    "delta", {"chunk_index": chunk.index, "text": chunk.separator}
+                )
 
-            if chunk.is_code_only:
-                assembled_chunks.append(chunk.text)
-                yield _format_sse("delta", {"chunk_index": chunk.index, "text": chunk.text})
+            if chunk.is_passthrough:
+                kept_text = (
+                    await self.translate_reference_titles(
+                        chunk.text, request, is_private=decision.is_private
+                    )
+                    if chunk.is_reference
+                    else chunk.text
+                )
+                assembled_chunks.append(kept_text)
+                yield _format_sse("delta", {"chunk_index": chunk.index, "text": kept_text})
                 yield _format_sse(
                     "chunk_done",
                     {
@@ -737,7 +964,7 @@ class TranslationService:
             )
             provider_req = ProviderRequest(
                 text=chunk.text,
-                source_lang=detected_lang,
+                source_lang=chunk.lang,
                 target_lang=request.target_lang,
                 tone=effective_tone,
                 glossary_section=chunk_glossary.format_prompt_section(),
@@ -770,6 +997,15 @@ class TranslationService:
                     cleaned_chunk = clean_translation_output(
                         raw_chunk, source_text=chunk.text
                     )
+                    cleaned_chunk, retry_in, retry_out = await self._maybe_retry_unfaithful(
+                        cleaned_translation=cleaned_chunk,
+                        base_request=provider_req,
+                        decision=decision,
+                        provider=provider,
+                        allowed_terms=allowed_cjk_terms,
+                    )
+                    in_tok += retry_in
+                    out_tok += retry_out
                     # Check & auto-repair CJK leakage seamlessly before finalizing
                     cleaned_chunk, repaired, extra_in, extra_out = (
                         await self._maybe_repair_cjk_leakage(
@@ -823,18 +1059,31 @@ class TranslationService:
                 )
                 return
 
-        final_text = "\n\n".join(assembled_chunks)
+        final_text = "".join(assembled_chunks)
         format_warnings = check_format_integrity(request.text, final_text)
+        is_paper = is_academic(request.tone, request.target_lang)
+        lost_numbers = missing_numbers(request.text, final_text) if is_paper else []
+        if lost_numbers:
+            format_warnings.append(f"number_mismatch:{', '.join(lost_numbers[:8])}")
+        # Reference lists legitimately keep their original script
+        checked_text = (
+            "".join(part for is_ref, part in split_reference_sections(final_text) if not is_ref)
+            if is_paper
+            else final_text
+        )
         remaining_leaks = find_leaked_source_segments(
-            final_text,
-            source_lang=detected_lang,
+            checked_text,
+            source_lang=leak_lang,
             target_lang=request.target_lang,
             allowed_terms=allowed_cjk_terms,
         )
         if remaining_leaks:
             format_warnings.append(f"cjk_leakage:{','.join(remaining_leaks[:5])}")
+        incomplete = self._is_incomplete(chunks, final_text, request, allowed_cjk_terms)
+        if incomplete:
+            format_warnings.append("untranslated_or_missing_text")
 
-        if final_text and not remaining_leaks:
+        if final_text and not remaining_leaks and not incomplete and not lost_numbers:
             await self.cache.set(
                 cache_key,
                 CachedTranslation(
@@ -882,7 +1131,7 @@ class TranslationService:
             "done",
             {
                 "request_id": request_id,
-                "translated_text": final_text,
+                "translated_text": self._finalize_text(final_text, request),
                 "provider_used": last_provider_used,
                 "model_used": last_model_used,
                 "cache_hit": False,

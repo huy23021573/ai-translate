@@ -33,6 +33,10 @@ def normalize_for_cache(text: str) -> str:
     return re.sub(r"\r\n?", "\n", text).strip()
 
 
+# Bump when prompts or language handling change so older translations are not reused.
+PIPELINE_VERSION = "3"
+
+
 def build_cache_key(
     *,
     text: str,
@@ -44,6 +48,7 @@ def build_cache_key(
     model_hint: str = "",
 ) -> str:
     key_dict: dict[str, str] = {
+        "pipeline_version": PIPELINE_VERSION,
         "text": normalize_for_cache(text),
         "source_lang": source_lang,
         "target_lang": target_lang,
