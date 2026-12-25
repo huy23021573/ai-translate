@@ -1,4 +1,4 @@
-"""Document translation orchestrator & async background job manager (PDF / DOCX / DOC)."""
+"""Điều phối dịch tài liệu và quản lý các tiến trình chạy nền (PDF / DOCX / DOC)."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from typing import Any, Literal
 from app.core.observability import log_translation_event
 from app.documents.batch_translator import BatchSegmentTranslator, BatchTranslationStats
 from app.documents.docx_translator import DocumentFormatError, translate_docx_bytes
+from app.documents.options import TranslationOptions
 from app.documents.pdf_translator import (
     PdfPageMeta,
     render_pdf_page_png,
@@ -132,7 +133,7 @@ class DocumentTranslationJob:
     comparison_items: list[dict[str, Any]] = field(default_factory=list, repr=False)
     task: asyncio.Task[None] | None = field(default=None, repr=False)
     pages_done: int = 0
-    # Finished parts, in order, so a viewer that connects late or reconnects gets all of them
+    # Các phần đã xong, theo thứ tự, để người vào xem muộn hoặc kết nối lại vẫn nhận đủ
     events: list[tuple[str, dict[str, Any]]] = field(default_factory=list, repr=False)
     page_pdfs: dict[int, bytes] = field(default_factory=dict, repr=False)
     changed: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
@@ -142,7 +143,7 @@ class DocumentTranslationJob:
         return self.status in {"completed", "failed", "cancelled"}
 
     def notify(self) -> None:
-        """Wake every viewer that waits for news about this job."""
+        """Báo cho mọi người đang chờ tin của tiến trình này."""
         changed, self.changed = self.changed, asyncio.Event()
         changed.set()
 
@@ -160,8 +161,19 @@ class DocumentTranslationJob:
         self.page_pdfs = {}
 
 
+# Thông tin chép sang tiến trình khi dịch xong, để giao diện đọc
+_FIELDS_FROM_RESULT = (
+    "doc_type", "output_filename", "media_type", "page_count", "pdf_pages", "docx_layout",
+    "comparison_items", "latency_ms",
+)
+_FIELDS_FROM_STATS = (
+    "detected_lang", "actual_detected_lang", "lang_mismatch", "privacy_level", "pii_detected",
+    "pii_types", "provider_used", "model_used", "academic", "fallback_triggered",
+)
+
+
 class DocumentTranslationService:
-    """Handles synchronous and async job-based PDF / Word structure-preserving translation."""
+    """Dịch PDF / Word giữ cấu trúc, chạy trực tiếp hoặc chạy nền theo tiến trình."""
 
     def __init__(
         self,
@@ -200,18 +212,12 @@ class DocumentTranslationService:
         file_bytes: bytes,
         *,
         filename: str,
-        source_lang: SourceLang = "auto",
-        target_lang: TargetLang = "vi",
-        mode: TranslationMode = "public",
-        internal_model: str | None = None,
-        tone: str | None = None,
-        is_confidential: bool = False,
-        glossary: dict[str, str] | None = None,
-        do_not_translate: list[str] | None = None,
+        options: TranslationOptions | None = None,
         progress_cb: Any | None = None,
         job: DocumentTranslationJob | None = None,
     ) -> TranslatedDocumentResult:
-        """Translate a whole file; with `job`, each finished page is published on it at once."""
+        """Dịch cả file; nếu có `job`, trang nào xong thì đưa lên ngay."""
+        options = options or TranslationOptions()
         ext = self.validate_upload(filename, len(file_bytes))
         start = time.perf_counter()
 
@@ -235,18 +241,14 @@ class DocumentTranslationService:
             out_bytes, out_ext, stats, page_metas = await translate_pdf_bytes(
                 file_bytes,
                 batch_translator=self.batch_translator,
-                source_lang=source_lang,
-                target_lang=target_lang,
-                mode=mode,
-                internal_model=internal_model,
-                tone=tone,
-                is_confidential=is_confidential,
-                glossary=glossary,
-                do_not_translate=do_not_translate,
+                options=options,
                 paddle_settings=self.translation_service.settings.paddle_layout,
                 progress_cb=progress_cb,
                 on_layout=_pdf_layout if job else None,
                 on_page=_pdf_page if job else None,
+                on_blocks=(
+                    (lambda blocks: job.add_event("blocks", {"items": blocks})) if job else None
+                ),
             )
             page_count = len(page_metas)
             pdf_pages, comparison_items = _pdf_metas_to_dicts(page_metas)
@@ -257,14 +259,7 @@ class DocumentTranslationService:
                     file_bytes,
                     filename=filename,
                     batch_translator=self.batch_translator,
-                    source_lang=source_lang,
-                    target_lang=target_lang,
-                    mode=mode,
-                    internal_model=internal_model,
-                    tone=tone,
-                    is_confidential=is_confidential,
-                    glossary=glossary,
-                    do_not_translate=do_not_translate,
+                    options=options,
                     progress_cb=progress_cb,
                     on_layout=(
                         (lambda layout: job.add_event("layout", {"docx_layout": layout}))
@@ -280,7 +275,7 @@ class DocumentTranslationService:
             )
 
         latency_ms = round((time.perf_counter() - start) * 1000, 2)
-        out_name = build_output_filename(filename, out_ext, target_lang)
+        out_name = build_output_filename(filename, out_ext, options.target_lang)
         media_type = MIME_BY_EXT.get(out_ext, "application/octet-stream")
 
         self.translation_service.metrics.record_success(
@@ -300,7 +295,7 @@ class DocumentTranslationService:
             detected_lang=stats.detected_lang,
             actual_detected_lang=stats.actual_detected_lang,
             lang_mismatch=stats.lang_mismatch,
-            target_lang=target_lang,
+            target_lang=options.target_lang,
             privacy_level=stats.privacy_level,
             pii_types_detected=stats.pii_types,
             total_segments=stats.total_segments,
@@ -334,12 +329,8 @@ class DocumentTranslationService:
                 if job.privacy_level == "private"
                 else self.job_ttl_seconds
             )
-            # Count from completion, otherwise a slow translation expires before it can be downloaded
-            if (now - (job.finished_at or job.created_at)) > ttl and job.status in {
-                "completed",
-                "failed",
-                "cancelled",
-            }:
+            # Tính từ lúc dịch xong, nếu không thì bản dịch chậm sẽ hết hạn trước khi kịp tải về
+            if job.is_finished and now - (job.finished_at or job.created_at) > ttl:
                 expired_ids.append(jid)
         for jid in expired_ids:
             self._jobs.pop(jid, None)
@@ -356,15 +347,9 @@ class DocumentTranslationService:
         file_bytes: bytes,
         *,
         filename: str,
-        source_lang: SourceLang = "auto",
-        target_lang: TargetLang = "vi",
-        mode: TranslationMode = "public",
-        internal_model: str | None = None,
-        tone: str | None = None,
-        is_confidential: bool = False,
-        glossary: dict[str, str] | None = None,
-        do_not_translate: list[str] | None = None,
+        options: TranslationOptions | None = None,
     ) -> DocumentTranslationJob:
+        options = options or TranslationOptions()
         self._cleanup_jobs()
         ext = self.validate_upload(filename, len(file_bytes))
         doc_type: Literal["pdf", "docx"] = "pdf" if ext == ".pdf" else "docx"
@@ -373,13 +358,13 @@ class DocumentTranslationService:
         job = DocumentTranslationJob(
             job_id=job_id,
             original_filename=filename,
-            source_lang_requested=source_lang,
-            target_lang=target_lang,
-            mode=mode,
+            source_lang_requested=options.source_lang,
+            target_lang=options.target_lang,
+            mode=options.mode,
             doc_type=doc_type,
             status="extracting",
             progress_percent=5,
-            privacy_level="private" if (mode == "internal" or is_confidential) else "public",
+            privacy_level="private" if options.is_private else "public",
             original_bytes=file_bytes if doc_type == "pdf" else None,
         )
         self._jobs[job_id] = job
@@ -391,7 +376,7 @@ class DocumentTranslationService:
                 job.status = "translating"
                 ratio = (done / total) if total > 0 else 1.0
                 if job.page_count:
-                    # Later pages are still being analysed, so their text cannot be counted yet
+                    # Các trang sau còn đang phân tích nên chưa đếm được chữ của chúng
                     ratio = job.pages_done / job.page_count
                 percent = min(92, max(10, int(10 + ratio * 82)))
                 job.progress_percent = max(job.progress_percent, percent)
@@ -402,38 +387,17 @@ class DocumentTranslationService:
                 res = await self.translate_document(
                     file_bytes,
                     filename=filename,
-                    source_lang=source_lang,
-                    target_lang=target_lang,
-                    mode=mode,
-                    internal_model=internal_model,
-                    tone=tone,
-                    is_confidential=is_confidential,
-                    glossary=glossary,
-                    do_not_translate=do_not_translate,
+                    options=options,
                     progress_cb=_on_progress,
                     job=job,
                 )
                 job.status = "rebuilding"
                 job.progress_percent = 97
                 job.result_bytes = res.content
-                job.doc_type = res.doc_type
-                job.output_filename = res.output_filename
-                job.media_type = res.media_type
-                job.page_count = res.page_count
-                job.pdf_pages = res.pdf_pages
-                job.docx_layout = res.docx_layout
-                job.comparison_items = res.comparison_items
-                job.latency_ms = res.latency_ms
-                job.detected_lang = res.stats.detected_lang
-                job.actual_detected_lang = res.stats.actual_detected_lang
-                job.lang_mismatch = res.stats.lang_mismatch
-                job.privacy_level = res.stats.privacy_level
-                job.pii_detected = res.stats.pii_detected
-                job.pii_types = res.stats.pii_types
-                job.provider_used = res.stats.provider_used
-                job.model_used = res.stats.model_used
-                job.academic = res.stats.academic
-                job.fallback_triggered = res.stats.fallback_triggered
+                for name in _FIELDS_FROM_RESULT:
+                    setattr(job, name, getattr(res, name))
+                for name in _FIELDS_FROM_STATS:
+                    setattr(job, name, getattr(res.stats, name))
                 job.done_segments = res.stats.unique_segments
                 job.total_segments = res.stats.unique_segments
                 job.progress_percent = 100
@@ -456,8 +420,8 @@ class DocumentTranslationService:
                     exc.user_message if isinstance(exc, AllProvidersFailedError) else str(exc)
                 ) or type(exc).__name__
             finally:
-                if job.status == "failed" and not job.pages_done:
-                    job.original_bytes = None  # otherwise the finished pages stay viewable
+                if job.status == "failed" and not any(n in {"page", "blocks"} for n, _ in job.events):
+                    job.original_bytes = None  # ngược lại thì các phần đã xong vẫn xem được
                 job.finished_at = time.monotonic()
                 job.notify()
 
@@ -483,20 +447,20 @@ class DocumentTranslationService:
             job.original_bytes if side == "original" else job.result_bytes
         )
         if side == "translated" and page_number in job.page_pdfs:
-            # The whole file is not ready yet, but this page is
+            # Cả file chưa xong nhưng trang này đã xong
             target_bytes, page_number = job.page_pdfs[page_number], 1
         if not target_bytes:
             raise DocumentFormatError("Dữ liệu PDF xem trước không khả dụng.")
         return render_pdf_page_png(target_bytes, page_number, dpi=dpi)
 
     async def build_job_word_copy(self, job: DocumentTranslationJob) -> tuple[bytes, str]:
-        """Return `(docx bytes, filename)` that shows the translated PDF unchanged in Word."""
+        """Trả về `(nội dung docx, tên file)` hiển thị nguyên vẹn bản PDF đã dịch trong Word."""
         if job.doc_type != "pdf" or not job.result_bytes:
             raise DocumentFormatError("Bản cho Word chỉ dùng cho tài liệu PDF đã dịch.")
         pictures = []
         for picture in iter_page_pictures(job.result_bytes):
             pictures.append(picture)
-            await asyncio.sleep(0)  # let other requests through between pages
+            await asyncio.sleep(0)  # cho các yêu cầu khác chạy xen giữa các trang
         content = await asyncio.to_thread(build_word_from_pictures, pictures)
         return content, f"{Path(job.output_filename).stem}.word.docx"
 
@@ -515,9 +479,9 @@ class DocumentTranslationService:
     async def watch_job(
         job: DocumentTranslationJob, *, after: int = 0, idle_seconds: float = 15.0
     ) -> AsyncIterator[tuple[int, str, dict[str, Any] | None]]:
-        """Yield `(number, name, data)` for each finished part, then `status` news until the end.
+        """Trả lần lượt `(số, tên, dữ liệu)` của từng phần đã xong, rồi tin `status` cho đến hết.
 
-        `after` skips the parts a reconnecting viewer already has. `ping` keeps the connection open.
+        `after` bỏ qua các phần mà người kết nối lại đã có. `ping` giữ cho kết nối không bị đóng.
         """
         sent = max(0, after)
         while True:

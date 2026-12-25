@@ -1,4 +1,4 @@
-"""Deterministic mock providers for testing routing, fallback, and streaming."""
+"""Nhà cung cấp giả lập cho kết quả cố định, để test chọn đường, dự phòng và stream."""
 
 from __future__ import annotations
 

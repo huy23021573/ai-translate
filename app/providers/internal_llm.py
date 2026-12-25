@@ -1,20 +1,19 @@
-"""InternalLLMProvider adapter for self-hosted OpenAI-compatible LLMs (Ollama / vLLM).
+"""Bộ kết nối LLM tự chạy có API kiểu OpenAI (Ollama / vLLM).
 
-Supports side-by-side internal model comparison & automatic model-adapted prompting:
+Cho phép so sánh các model nội bộ, và tự chọn prompt theo model:
 1. `TranslateGemma` (`translategemma:12b`, `translategemma:4b`, `translategemma:27b`):
-   - Uses Google's official single-turn user-only prompt format (2 blank lines, no `system` role)
-   - Enforces Glossary & Do-Not-Translate deterministically via `ZXK00Q` placeholder locking
-2. `Qwen3` (`qwen3:14b`, etc.) & general instruction LLMs:
-   - Uses structured system + user prompts with `reasoning_effort="none"` & `<think>` filtering
-3. Safe Internal-Only Model Fallback:
-   - If the requested primary internal model is not yet pulled on Ollama (HTTP 404),
-     automatically falls back to `secondary_model` (e.g. `qwen3:14b`) on the SAME internal server
-     — NEVER touching any external/public API.
+   - Dùng prompt một lượt chính thức của Google (2 dòng trống, không có vai `system`)
+   - Giữ đúng thuật ngữ và từ không dịch bằng cách khóa mã `ZXK00Q`
+2. `Qwen3` (`qwen3:14b`, v.v.) và các LLM làm theo lời dặn:
+   - Dùng prompt system + user, `reasoning_effort="none"` và lọc `<think>`
+3. Dự phòng an toàn, chỉ trong nội bộ:
+   - Nếu model chính chưa được tải về Ollama (HTTP 404), tự chuyển sang
+     `secondary_model` (ví dụ `qwen3:14b`) trên CÙNG máy chủ nội bộ,
+     KHÔNG BAO GIỜ gọi API bên ngoài.
 """
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -34,14 +33,15 @@ from app.providers.base import (
     ProviderResult,
     StreamDelta,
     TranslationProvider,
+    stream_mock_text,
 )
 from app.providers.openai_compat import openai_compat_complete, openai_compat_stream
 
 
 class _ProtectedTokenStreamRestorer:
-    """Restores `ZXK00Q` glossary/DNT placeholders incrementally during SSE streaming."""
+    """Trả lại dần các mã `ZXK00Q` thành thuật ngữ trong lúc stream SSE."""
 
-    _MAX_HOLD = 8  # Length of `ZXK00Q` is 6; hold back at most 8 trailing chars near `Z`
+    _MAX_HOLD = 8  # `ZXK00Q` dài 6 ký tự; giữ lại tối đa 8 ký tự cuối gần chữ `Z`
 
     def __init__(self, token_map: dict[str, str]) -> None:
         self._map = token_map
@@ -55,7 +55,7 @@ class _ProtectedTokenStreamRestorer:
         self._buf += chunk
         self._buf = restore_protected_terms(self._buf, self._map)
 
-        # Hold back potential partial `ZXK...` prefix at tail of buffer
+        # Giữ lại phần đầu `ZXK...` có thể chưa trọn ở cuối bộ đệm
         upper_tail = self._buf[-self._MAX_HOLD :].upper()
         z_pos = upper_tail.rfind("Z")
         if z_pos != -1:
@@ -79,7 +79,7 @@ class _ProtectedTokenStreamRestorer:
 
 
 class InternalLLMProvider(TranslationProvider):
-    """Self-hosted LLM adapter (`translategemma:12b` + `qwen3:14b`). ALWAYS `is_internal = True`."""
+    """Bộ kết nối LLM tự chạy (`translategemma:12b` + `qwen3:14b`). LUÔN có `is_internal = True`."""
 
     name = "internal_llm"
     kind = "internal_llm"
@@ -100,8 +100,8 @@ class InternalLLMProvider(TranslationProvider):
     def resolve_model(self, preferred_model: str | None = None) -> str:
         cleaned = (preferred_model or "").strip()
         if cleaned:
-            # Restrict arbitrary overrides strictly to configured internal models if list is non-empty,
-            # or allow configured family tags (`translategemma:*`, `qwen*`) on the internal server.
+            # Chỉ nhận các model nội bộ đã cấu hình nếu danh sách không rỗng,
+            # hoặc các họ model được phép (`translategemma:*`, `qwen*`) trên máy chủ nội bộ.
             allowed = set(self.settings.available_models)
             if cleaned in allowed or cleaned.startswith(("translategemma", "qwen")):
                 return cleaned
@@ -140,11 +140,21 @@ class InternalLLMProvider(TranslationProvider):
         user_prompt = build_user_prompt(request.text, target_lang=request.target_lang)
         return system_prompt, user_prompt, {}
 
+    @staticmethod
+    def _mock_text(request: ProviderRequest, token_map: dict[str, str]) -> str:
+        text = request.text
+        if token_map:
+            # Thử cả bước che và trả lại thuật ngữ khi chạy giả lập
+            text, _ = protect_terms_for_mt(
+                text, terms=request.strict_terms, do_not_translate=request.strict_dnt
+            )
+        return restore_protected_terms(f"[VI-INTERNAL-LLM:{request.source_lang}] {text}", token_map)
+
     def _extra_body_for_model(self, active_model: str) -> dict[str, Any] | None:
         if is_translategemma_model(active_model):
             return None
         if self.settings.disable_thinking:
-            # Ollama `/v1/chat/completions` disables Qwen3 thinking cleanly via `reasoning_effort="none"`.
+            # Ollama `/v1/chat/completions` tắt phần suy nghĩ của Qwen3 bằng `reasoning_effort="none"`.
             return {"reasoning_effort": "none"}
         return None
 
@@ -163,19 +173,7 @@ class InternalLLMProvider(TranslationProvider):
         )
 
         if self.backend == "mock":
-            raw_mock = f"[VI-INTERNAL-LLM:{request.source_lang}:{active_model}] {request.text}"
-            if token_map:
-                # Verify roundtrip term restoration in mock mode too
-                masked_mock, tmap = protect_terms_for_mt(
-                    request.text,
-                    terms=request.strict_terms,
-                    do_not_translate=request.strict_dnt,
-                )
-                raw_mock = restore_protected_terms(
-                    f"[VI-INTERNAL-LLM:{request.source_lang}] {masked_mock}", tmap
-                )
-            else:
-                raw_mock = f"[VI-INTERNAL-LLM:{request.source_lang}] {request.text}"
+            raw_mock = self._mock_text(request, token_map)
             return ProviderResult(
                 translated_text=raw_mock,
                 provider_name=self.name,
@@ -223,28 +221,10 @@ class InternalLLMProvider(TranslationProvider):
         is_tg = is_translategemma_model(active_model)
 
         if self.backend == "mock":
-            if token_map:
-                masked_mock, tmap = protect_terms_for_mt(
-                    request.text,
-                    terms=request.strict_terms,
-                    do_not_translate=request.strict_dnt,
-                )
-                full = restore_protected_terms(
-                    f"[VI-INTERNAL-LLM:{request.source_lang}] {masked_mock}", tmap
-                )
-            else:
-                full = f"[VI-INTERNAL-LLM:{request.source_lang}] {request.text}"
-            parts = full.split(" ")
-            for idx, part in enumerate(parts):
-                piece = part if idx == 0 else f" {part}"
-                await asyncio.sleep(0)
-                yield StreamDelta(text=piece, done=False)
-            yield StreamDelta(
-                text="",
-                input_tokens=max(1, (len(system_prompt or "") + len(user_prompt)) // 4),
-                output_tokens=max(1, len(full) // 4),
-                done=True,
-            )
+            full = self._mock_text(request, token_map)
+            input_tokens = max(1, (len(system_prompt or "") + len(user_prompt)) // 4)
+            async for delta in stream_mock_text(full, input_tokens=input_tokens):
+                yield delta
             return
 
         restorer = _ProtectedTokenStreamRestorer(token_map) if token_map else None
@@ -290,11 +270,13 @@ class InternalLLMProvider(TranslationProvider):
             async for delta in self._stream_once(request, active_model):
                 if delta.text:
                     emitted_any = True
+                delta.model_name = active_model
                 yield delta
         except ProviderError as exc:
             backup_model = self._fallback_internal_model(active_model)
             if not emitted_any and backup_model and self._is_model_missing_error(exc):
                 async for delta in self._stream_once(request, backup_model):
+                    delta.model_name = backup_model
                     yield delta
                 return
             raise

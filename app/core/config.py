@@ -1,4 +1,4 @@
-"""Environment-driven application settings for 2-mode Hybrid Translation (Public & Internal)."""
+"""Cấu hình ứng dụng đọc từ biến môi trường, cho hai chế độ Public và Internal."""
 
 from __future__ import annotations
 
@@ -126,7 +126,7 @@ class Settings(BaseModel):
     paddle_layout: PaddleLayoutSettings = Field(default_factory=PaddleLayoutSettings)
 
     @classmethod
-    def from_env(cls) -> "Settings":
+    def from_env(cls) -> Settings:
         return cls(
             app_name=_get_str("APP_NAME", "ai-translate"),
             app_env=_get_str("APP_ENV", "development"),

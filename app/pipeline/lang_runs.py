@@ -1,4 +1,4 @@
-"""Split mixed-language text into same-language runs so each part is translated from its real language."""
+"""Tách văn bản nhiều thứ tiếng thành các phần cùng ngôn ngữ, để dịch đúng từ ngôn ngữ thật."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ class LanguageRun:
 
 
 def split_language_runs(text: str, dominant: DetectedLang) -> list[LanguageRun]:
-    """Return contiguous runs covering `text`; neutral parts join the neighbouring run."""
+    """Trả về các phần liền nhau phủ hết `text`; phần trung tính nhập vào phần bên cạnh."""
     runs: list[LanguageRun] = []
     leading_neutral = False
 
@@ -80,7 +80,7 @@ def plan_chunks(
     max_chars_cjk: int,
     context_sentences: int,
 ) -> list[TextChunk]:
-    """Chunk `text` per language run, recording each chunk's language and original separator."""
+    """Chia `text` theo từng phần ngôn ngữ, ghi lại ngôn ngữ và khoảng cách gốc của mỗi phần."""
     stripped = text.strip()
     runs = split_language_runs(stripped, dominant)
     has_foreign_run = any(run.lang != target_lang for run in runs)

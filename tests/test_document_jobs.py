@@ -1,4 +1,4 @@
-"""Tests for how long a finished document job stays downloadable."""
+"""Test thời gian còn tải được của tài liệu đã dịch xong."""
 
 from __future__ import annotations
 

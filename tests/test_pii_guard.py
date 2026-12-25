@@ -1,4 +1,4 @@
-"""Tests for PIIGuard sensitive data and secret detection."""
+"""Test PIIGuard phát hiện dữ liệu nhạy cảm và khóa bí mật."""
 
 from __future__ import annotations
 
@@ -51,12 +51,12 @@ class TestPIIGuard(unittest.TestCase):
         self.assertIn("api_key_or_secret", res_jwt.pii_types)
 
     def test_detects_credit_card_with_luhn(self) -> None:
-        # Valid Luhn test Visa number
+        # Số Visa thử nghiệm hợp lệ theo Luhn
         res_valid = self.guard.scan("Card: 4532-0151-1283-0366")
         self.assertTrue(res_valid.has_pii)
         self.assertIn("credit_card", res_valid.pii_types)
 
-        # Invalid Luhn should NOT trigger credit_card
+        # Sai Luhn thì KHÔNG được báo credit_card
         res_invalid = self.guard.scan("Order code: 4532-0151-1283-0367")
         self.assertNotIn("credit_card", res_invalid.pii_types)
 

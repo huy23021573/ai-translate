@@ -1,4 +1,4 @@
-"""Tests for Glossary filtering, word boundaries, CJK matching, and versioning."""
+"""Test lọc thuật ngữ, ranh giới từ, khớp chữ CJK và phiên bản bảng thuật ngữ."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ class TestGlossary(unittest.TestCase):
         self.assertNotIn("Redis", section)
 
     def test_word_boundary_prevents_partial_english_match(self) -> None:
-        # "main" should NOT match inside "domain" or "maintain"
+        # "main" KHÔNG được khớp bên trong "domain" hay "maintain"
         match = self.base.filter_for_text("We maintain our primary domain name.")
         self.assertNotIn("main", match.terms)
         self.assertFalse(match.has_matches)

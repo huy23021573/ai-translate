@@ -1,0 +1,15 @@
+# Chạy: ruff check app tests
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+extend-exclude = [".venv*", ".paddlex_cache"]
+
+[tool.ruff.lint]
+# Lỗi, code thừa, thứ tự import, chỗ dễ sai và cú pháp cũ
+select = ["E", "F", "I", "B", "UP"]
+# Dòng dài chủ yếu là prompt và thông báo tiếng Việt
+# `zip` thường được cố ý dùng với các danh sách dài ngắn khác nhau
+ignore = ["E501", "B905"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends", "fastapi.File", "fastapi.Form", "fastapi.Query"]

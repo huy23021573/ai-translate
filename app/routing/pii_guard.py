@@ -1,6 +1,6 @@
-"""PII & secret detector used by the privacy firewall.
+"""Phát hiện dữ liệu cá nhân và khóa bí mật, phục vụ lớp chặn lộ dữ liệu.
 
-NOTE: Never return or log the matched raw sensitive value. Only return type labels.
+LƯU Ý: không bao giờ trả về hay ghi nhật ký giá trị nhạy cảm tìm được. Chỉ trả về tên loại.
 """
 
 from __future__ import annotations
@@ -15,39 +15,39 @@ class PIIScanResult:
     pii_types: tuple[str, ...] = field(default_factory=tuple)
 
 
-# Pre-compiled detection patterns.
+# Các mẫu tìm kiếm đã biên dịch sẵn.
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
 
-# International & Vietnamese mobile/landline phone numbers
+# Số điện thoại di động/cố định của Việt Nam và quốc tế
 _PHONE_RE = re.compile(
     r"(?<!\w)(?:\+84|0)(?:[\s.\-]?[1-9])(?:[\s.\-]?\d){7,9}(?!\w)"
     r"|(?<!\w)\+(?:[1-9]\d{0,2})[\s.\-]?(?:\(?\d{2,4}\)?[\s.\-]?)\d{3,4}[\s.\-]?\d{3,4}(?!\w)"
 )
 
-# Vietnamese Citizen ID (CCCD: 12 digits) or legacy CMND (9 digits) with contextual cue or standalone CCCD
+# CCCD Việt Nam (12 số) hoặc CMND cũ (9 số) có từ gợi ý đi kèm, hoặc CCCD đứng riêng
 _CCCD_CONTEXT_RE = re.compile(
     r"(?i)(?:cccd|cmnd|căn\s*cước|chứng\s*minh\s*nhân\s*dân|national\s*id|id\s*number)"
     r"[\s:#\-]*\d{9,12}\b"
 )
 _CCCD_STANDALONE_RE = re.compile(r"(?<!\d)0\d{11}(?!\d)")
 
-# API keys, cloud secrets, JWTs, private keys
+# API key, khóa dịch vụ đám mây, JWT, khóa riêng
 _API_KEY_PATTERNS: list[re.Pattern[str]] = [
-    re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}\b"),  # OpenAI / Anthropic-style keys
-    re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}\b"),  # Google API keys
-    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),  # GitHub tokens
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),  # AWS Access Key ID
-    re.compile(r"\bxox[baprs]-[0-9A-Za-z\-]{10,}\b"),  # Slack tokens
+    re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}\b"),  # Khóa kiểu OpenAI / Anthropic
+    re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}\b"),  # Khóa API của Google
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),  # Token của GitHub
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),  # Mã AWS Access Key
+    re.compile(r"\bxox[baprs]-[0-9A-Za-z\-]{10,}\b"),  # Token của Slack
     re.compile(r"\bBearer\s+[A-Za-z0-9\-_=]+\.[A-Za-z0-9\-_=]+\.[A-Za-z0-9\-_.+/=]*\b"),
-    re.compile(r"\beyJ[A-Za-z0-9\-_]{10,}\.eyJ[A-Za-z0-9\-_]{10,}\.[A-Za-z0-9\-_.+/=]{10,}\b"),  # JWT
+    re.compile(r"\beyJ[A-Za-z0-9\-_]{10,}\.eyJ[A-Za-z0-9\-_]{10,}\.[A-Za-z0-9\-_.+/=]{10,}\b"),  # Mã JWT
     re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
     re.compile(r"(?i)\b(?:api[_\-]?key|secret[_\-]?key|access[_\-]?token|password)\s*[:=]\s*['\"]?[A-Za-z0-9_\-./+=]{12,}"),
 ]
 
-# Potential credit card numbers (validated via Luhn checksum)
+# Số có thể là thẻ tín dụng (kiểm tra bằng thuật toán Luhn)
 _CARD_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d[ \-]?){13,19}(?!\d)")
 
-# Confidentiality classification markers inside documents
+# Dấu phân loại mật bên trong tài liệu
 _CONFIDENTIAL_MARKER_RE = re.compile(
     r"(?i)\b(?:strictly\s+confidential|top\s+secret|internal\s+only|do\s+not\s+distribute)\b"
     r"|tài\s*liệu\s*mật|tuyệt\s*mật|lưu\s*hành\s*nội\s*bộ"
@@ -70,7 +70,7 @@ def _passes_luhn(digits: str) -> bool:
 
 
 class PIIGuard:
-    """Scans input text for sensitive personal data, secrets, and confidential labels."""
+    """Quét văn bản tìm dữ liệu cá nhân, khóa bí mật và nhãn bảo mật."""
 
     def __init__(self, enabled: bool = True) -> None:
         self.enabled = enabled

@@ -1,8 +1,8 @@
-"""Shared async OpenAI-compatible Chat Completions HTTP/SSE helper.
+"""Hàm gọi Chat Completions kiểu OpenAI qua HTTP/SSE, dùng chung.
 
-Works seamlessly with:
-- Internal self-hosted LLMs: Ollama (`/v1`), vLLM, TGI (supports `think: false` for Qwen3)
-- Public cloud LLMs: Gemini OpenAI-compat endpoint, OpenAI, etc.
+Dùng được với:
+- LLM tự chạy trong nội bộ: Ollama (`/v1`), vLLM, TGI (hỗ trợ `think: false` cho Qwen3)
+- LLM trên mạng: Gemini qua endpoint kiểu OpenAI, OpenAI, v.v.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ def _endpoint(base_url: str) -> str:
 
 
 class _ThinkTagFilter:
-    """Streaming filter that suppresses `<think>...</think>` blocks if a reasoning model emits them."""
+    """Lọc bỏ khối `<think>...</think>` khi stream, nếu model có phát ra."""
 
     _OPEN = "<think>"
     _CLOSE = "</think>"
@@ -51,7 +51,7 @@ class _ThinkTagFilter:
                     self._buf = self._buf[end_idx + len(self._CLOSE) :].lstrip("\n")
                     self._in_think = False
                     continue
-                # Keep tail bytes in case closing tag spans chunks
+                # Giữ lại phần cuối phòng khi thẻ đóng bị cắt giữa hai mẩu
                 if len(self._buf) > len(self._CLOSE):
                     self._buf = self._buf[-(len(self._CLOSE) - 1) :]
                 break
@@ -64,7 +64,7 @@ class _ThinkTagFilter:
                 self._in_think = True
                 continue
 
-            # Hold back potential partial `<think>` prefix at end of buffer
+            # Giữ lại phần đầu `<think>` có thể chưa trọn ở cuối bộ đệm
             keep = 0
             for k in range(1, min(len(self._OPEN), len(self._buf)) + 1):
                 if self._OPEN.startswith(self._buf[-k:]):
@@ -89,10 +89,10 @@ class _ThinkTagFilter:
 
 
 def _build_messages(system_prompt: str | None, user_prompt: str) -> list[dict[str, str]]:
-    """Build OpenAI chat messages, omitting the `system` role when `system_prompt` is None/empty.
+    """Tạo danh sách tin nhắn kiểu OpenAI, bỏ vai `system` khi `system_prompt` trống.
 
-    Models like Google `TranslateGemma` (Gemma 3 chat template) require a single `user` turn
-    with no separate `system` message.
+    Các model như Google `TranslateGemma` (khuôn chat Gemma 3) cần đúng một lượt `user`,
+    không có tin nhắn `system` riêng.
     """
     if system_prompt and system_prompt.strip():
         return [
@@ -193,6 +193,7 @@ async def openai_compat_stream(
         "temperature": temperature,
         "max_tokens": max_tokens,
         "stream": True,
+        "stream_options": {"include_usage": True},
     }
     if extra_body:
         payload.update(extra_body)
@@ -222,9 +223,8 @@ async def openai_compat_stream(
                     event = json.loads(data_str)
                 except json.JSONDecodeError:
                     continue
-                choices = event.get("choices") or []
-                if not choices:
-                    continue
+                # Sự kiện cuối của một số máy chủ có số token nhưng không có choices
+                choices = event.get("choices") or [{}]
                 delta_text = (choices[0].get("delta") or {}).get("content") or ""
                 if think_filter is not None and delta_text:
                     delta_text = think_filter.feed(delta_text)

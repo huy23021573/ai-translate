@@ -1,6 +1,6 @@
-"""Turns provider failures into a Vietnamese message that says what happened and what to do.
+"""Đổi lỗi của nhà cung cấp thành thông báo tiếng Việt: chuyện gì xảy ra và cần làm gì.
 
-Only reason codes and PII type labels are used, so no document text, key or server address leaks.
+Chỉ dùng mã lý do và tên loại dữ liệu cá nhân, nên không lộ nội dung, khóa hay địa chỉ máy chủ.
 """
 
 from __future__ import annotations
@@ -47,7 +47,7 @@ _PUBLIC_REASONS = {
 
 
 def reason_from_http_error(exc: Exception) -> str:
-    """Classify an httpx error raised while calling a provider."""
+    """Phân loại lỗi httpx xảy ra khi gọi nhà cung cấp."""
     if isinstance(exc, (httpx.ConnectTimeout, httpx.ConnectError)):
         return "connect"
     if isinstance(exc, httpx.TimeoutException):
@@ -56,7 +56,7 @@ def reason_from_http_error(exc: Exception) -> str:
 
 
 def reason_from_status(status_code: int, body: str = "") -> str:
-    # Gemini answers 400, not 401, when the API key is wrong
+    # Gemini trả 400, không phải 401, khi API key sai
     if status_code in (401, 403) or (status_code == 400 and "api key" in body.lower()):
         return "auth"
     if status_code == 404:
@@ -69,7 +69,7 @@ def reason_from_status(status_code: int, body: str = "") -> str:
 def describe_failure(
     *, is_private: bool, causes: Iterable[tuple[str, str]], pii_types: Iterable[str] = ()
 ) -> str:
-    """`causes` holds (provider_name, reason) pairs; empty means no provider could be tried."""
+    """`causes` gồm các cặp (tên nhà cung cấp, lý do); rỗng nghĩa là không có nhà cung cấp nào để thử."""
     sentences: list[str] = []
     if is_private:
         labels = [_PII_LABELS.get(p, p) for p in pii_types]

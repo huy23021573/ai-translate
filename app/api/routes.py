@@ -1,4 +1,4 @@
-"""FastAPI route definitions for Hybrid Text & Document Translation Service."""
+"""Các đường dẫn API của dịch vụ dịch văn bản và tài liệu."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from fastapi.responses import Response, StreamingResponse
 from app.core.config import Settings
 from app.core.observability import MetricsCollector
 from app.documents.docx_translator import DocumentFormatError
+from app.documents.options import TranslationOptions
 from app.documents.service import (
     MIME_BY_EXT,
     DocumentTranslationJob,
@@ -78,6 +79,65 @@ def _parse_glossary_and_dnt(
 
     dnt = [s.strip() for s in (do_not_translate or "").split(",") if s.strip()]
     return glossary, dnt
+
+
+def _document_options(
+    source_lang: SourceLang = Form("auto"),
+    target_lang: TargetLang = Form("vi"),
+    mode: TranslationMode = Form("public"),
+    internal_model: str = Form(""),
+    tone: str = Form(""),
+    is_confidential: bool = Form(False),
+    glossary_json: str = Form(""),
+    do_not_translate: str = Form(""),
+) -> TranslationOptions:
+    """Đọc các trường form dùng chung cho hai endpoint tải tài liệu lên."""
+    glossary, dnt = _parse_glossary_and_dnt(glossary_json, do_not_translate)
+    return TranslationOptions(
+        source_lang=source_lang,
+        target_lang=target_lang,
+        mode=mode,
+        internal_model=internal_model.strip() or None,
+        tone=tone or None,
+        is_confidential=is_confidential or (mode == "internal"),
+        glossary=glossary,
+        do_not_translate=dnt,
+    )
+
+
+def _find_job(
+    doc_service: DocumentTranslationService, job_id: str, what: str = "tiến trình dịch tài liệu"
+) -> DocumentTranslationJob:
+    job = doc_service.get_job(job_id)
+    if job is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Không tìm thấy {what} (hoặc đã hết hạn).",
+        )
+    return job
+
+
+def _require_text(payload: TranslateRequest) -> None:
+    if not payload.text.strip():
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Field 'text' must not be blank.",
+        )
+
+
+def _bad_document(exc: DocumentFormatError) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+
+
+def _providers_failed(exc: AllProvidersFailedError) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail={
+            "error": "all_providers_failed",
+            "privacy_enforced": exc.is_private,
+            "message": exc.user_message,
+        },
+    )
 
 
 def _job_to_response(job: DocumentTranslationJob) -> DocumentJobResponse:
@@ -161,22 +221,11 @@ async def translate_text(
     payload: TranslateRequest,
     service: TranslationService = Depends(get_service),
 ) -> TranslateResponse:
-    if not payload.text.strip():
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Field 'text' must not be blank.",
-        )
+    _require_text(payload)
     try:
         return await service.translate(payload)
     except AllProvidersFailedError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={
-                "error": "all_providers_failed",
-                "privacy_enforced": exc.is_private,
-                "message": exc.user_message,
-            },
-        ) from exc
+        raise _providers_failed(exc) from exc
 
 
 @router.post("/v1/translate/stream", tags=["translation"])
@@ -184,11 +233,7 @@ async def translate_text_stream(
     payload: TranslateRequest,
     service: TranslationService = Depends(get_service),
 ) -> StreamingResponse:
-    if not payload.text.strip():
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Field 'text' must not be blank.",
-        )
+    _require_text(payload)
     return StreamingResponse(
         service.translate_stream(payload),
         media_type="text/event-stream",
@@ -207,37 +252,19 @@ async def translate_text_stream(
 )
 async def start_document_translation(
     file: UploadFile = File(...),
-    source_lang: SourceLang = Form("auto"),
-    target_lang: TargetLang = Form("vi"),
-    mode: TranslationMode = Form("public"),
-    internal_model: str = Form(""),
-    tone: str = Form(""),
-    is_confidential: bool = Form(False),
-    glossary_json: str = Form(""),
-    do_not_translate: str = Form(""),
+    options: TranslationOptions = Depends(_document_options),
     doc_service: DocumentTranslationService = Depends(get_document_service),
 ) -> DocumentJobResponse:
-    glossary, dnt = _parse_glossary_and_dnt(glossary_json, do_not_translate)
     file_bytes = await file.read()
     try:
         job = doc_service.start_job(
             file_bytes,
             filename=file.filename or "document",
-            source_lang=source_lang,
-            target_lang=target_lang,
-            mode=mode,
-            internal_model=internal_model.strip() or None,
-            tone=tone or None,
-            is_confidential=is_confidential or (mode == "internal"),
-            glossary=glossary,
-            do_not_translate=dnt,
+            options=options,
         )
         return _job_to_response(job)
     except DocumentFormatError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=str(exc),
-        ) from exc
+        raise _bad_document(exc) from exc
 
 
 @router.get(
@@ -249,12 +276,7 @@ async def get_document_translation_status(
     job_id: str,
     doc_service: DocumentTranslationService = Depends(get_document_service),
 ) -> DocumentJobResponse:
-    job = doc_service.get_job(job_id)
-    if job is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Không tìm thấy tiến trình dịch tài liệu (hoặc đã hết hạn).",
-        )
+    job = _find_job(doc_service, job_id)
     return _job_to_response(job)
 
 
@@ -267,14 +289,9 @@ async def stream_document_translation(
     request: Request,
     doc_service: DocumentTranslationService = Depends(get_document_service),
 ) -> StreamingResponse:
-    """Server-Sent Events of a job: `layout`, then `page` (PDF) or `segments` (Word), and `status`."""
-    job = doc_service.get_job(job_id)
-    if job is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Không tìm thấy tiến trình dịch tài liệu (hoặc đã hết hạn).",
-        )
-    # Browsers send the last event they received when they reconnect
+    """Sự kiện SSE của một tiến trình: `layout`, `blocks` và `page` (PDF) hoặc `segments` (Word), `status`."""
+    job = _find_job(doc_service, job_id)
+    # Khi kết nối lại, trình duyệt gửi kèm số của sự kiện cuối cùng đã nhận
     last_id = request.headers.get("last-event-id", "")
     after = int(last_id) if last_id.isascii() and last_id.isdigit() else 0
 
@@ -306,37 +323,24 @@ async def download_translated_document(
     format: Literal["original", "word"] = Query(default="original"),
     doc_service: DocumentTranslationService = Depends(get_document_service),
 ) -> Response:
-    job = doc_service.get_job(job_id)
-    if job is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Không tìm thấy file đã dịch (hoặc đã hết hạn).",
-        )
+    job = _find_job(doc_service, job_id, "file đã dịch")
     if job.status != "completed" or job.result_bytes is None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Tài liệu chưa dịch xong.",
         )
+    content, filename, media_type = job.result_bytes, job.output_filename, job.media_type
     if format == "word":
+        media_type = MIME_BY_EXT[".docx"]
         try:
             content, filename = await doc_service.build_job_word_copy(job)
         except DocumentFormatError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
-            ) from exc
-        return Response(
-            content=content,
-            media_type=MIME_BY_EXT[".docx"],
-            headers={
-                "Content-Disposition": _content_disposition_attachment(filename),
-                "Cache-Control": "private, no-store",
-            },
-        )
+            raise _bad_document(exc) from exc
     return Response(
-        content=job.result_bytes,
-        media_type=job.media_type,
+        content=content,
+        media_type=media_type,
         headers={
-            "Content-Disposition": _content_disposition_attachment(job.output_filename),
+            "Content-Disposition": _content_disposition_attachment(filename),
             "Cache-Control": "private, no-store",
         },
     )
@@ -350,13 +354,8 @@ async def get_document_comparison_data(
     job_id: str,
     doc_service: DocumentTranslationService = Depends(get_document_service),
 ) -> dict[str, Any]:
-    """Return structured side-by-side layout and segment comparison data for a completed job."""
-    job = doc_service.get_job(job_id)
-    if job is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Không tìm thấy tài liệu đối chiếu (hoặc đã hết hạn).",
-        )
+    """Trả về bố cục và từng đoạn để đối chiếu song song khi tiến trình đã xong."""
+    job = _find_job(doc_service, job_id, "tài liệu đối chiếu")
     if job.status != "completed":
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -389,7 +388,7 @@ async def get_document_pdf_page_image(
     dpi: int = Query(default=144, ge=72, le=220),
     doc_service: DocumentTranslationService = Depends(get_document_service),
 ) -> Response:
-    """Render a single page of the original or translated PDF as PNG for visual side-by-side review."""
+    """Vẽ một trang của PDF gốc hoặc PDF đã dịch thành ảnh PNG để đối chiếu."""
     try:
         png_bytes = doc_service.render_job_pdf_page(
             job_id, side, page_number, dpi=dpi
@@ -426,46 +425,21 @@ async def cancel_document_translation(
 @router.post("/v1/translate/file", tags=["document-translation"])
 async def translate_document_direct(
     file: UploadFile = File(...),
-    source_lang: SourceLang = Form("auto"),
-    target_lang: TargetLang = Form("vi"),
-    mode: TranslationMode = Form("public"),
-    internal_model: str = Form(""),
-    tone: str = Form(""),
-    is_confidential: bool = Form(False),
-    glossary_json: str = Form(""),
-    do_not_translate: str = Form(""),
+    options: TranslationOptions = Depends(_document_options),
     doc_service: DocumentTranslationService = Depends(get_document_service),
 ) -> Response:
-    """Synchronous one-shot file translation endpoint returning the translated file directly."""
-    glossary, dnt = _parse_glossary_and_dnt(glossary_json, do_not_translate)
+    """Dịch file trong một lần gọi và trả thẳng về file đã dịch."""
     file_bytes = await file.read()
     try:
         result = await doc_service.translate_document(
             file_bytes,
             filename=file.filename or "document",
-            source_lang=source_lang,
-            target_lang=target_lang,
-            mode=mode,
-            internal_model=internal_model.strip() or None,
-            tone=tone or None,
-            is_confidential=is_confidential or (mode == "internal"),
-            glossary=glossary,
-            do_not_translate=dnt,
+            options=options,
         )
     except DocumentFormatError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=str(exc),
-        ) from exc
+        raise _bad_document(exc) from exc
     except AllProvidersFailedError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={
-                "error": "all_providers_failed",
-                "privacy_enforced": exc.is_private,
-                "message": exc.user_message,
-            },
-        ) from exc
+        raise _providers_failed(exc) from exc
 
     return Response(
         content=result.content,

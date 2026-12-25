@@ -4,11 +4,11 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AI Translate — Dịch Văn Bản & Tài Liệu</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261224" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261225d" />
 </head>
 <body>
   <div class="app-shell">
-    <!-- Minimalist Top Header -->
+    <!-- Thanh tiêu đề -->
     <header class="topbar">
       <div class="brand">
         <div class="brand-logo" aria-hidden="true">文</div>
@@ -29,12 +29,12 @@
       </div>
     </header>
 
-    <!-- Main Workspace -->
+    <!-- Khu vực làm việc chính -->
     <main class="workspace" id="workspaceRoot">
-      <!-- Clean Single-Row Toolbar: Tab Switch + Source <-> Target + Tone + Glossary + Internal -->
+      <!-- Thanh công cụ một dòng: chuyển thẻ + ngôn ngữ nguồn, đích + văn phong + thuật ngữ + nội bộ -->
       <section class="toolbar" aria-label="Tùy chọn dịch">
         <div class="toolbar-left">
-          <!-- Input Type Switch: Text vs Document -->
+          <!-- Chọn kiểu đầu vào: văn bản hoặc tài liệu -->
           <div class="tab-switch" role="tablist" aria-label="Loại dịch">
             <button type="button" id="tabTextBtn" class="tab-btn active" role="tab" aria-selected="true">
               Văn bản
@@ -44,7 +44,7 @@
             </button>
           </div>
 
-          <!-- Bidirectional Language Pair Selector -->
+          <!-- Chọn cặp ngôn ngữ hai chiều -->
           <div class="lang-pair">
             <select id="sourceLangSelect" class="lang-select" aria-label="Ngôn ngữ nguồn">
               <option value="auto" selected>Tự động</option>
@@ -71,7 +71,7 @@
           </div>
         </div>
 
-        <!-- Compact Controls: Tone, Glossary Toggle, Internal Toggle -->
+        <!-- Tùy chọn gọn: văn phong, bật thuật ngữ, bật nội bộ -->
         <div class="toolbar-right">
           <label class="select-wrap" title="Chọn văn phong bản dịch">
             <span>Văn phong:</span>
@@ -107,7 +107,7 @@
         </div>
       </section>
 
-      <!-- Custom Tone Input (only shown when Tone = "Tùy chỉnh...") -->
+      <!-- Ô nhập văn phong riêng (chỉ hiện khi chọn "Tùy chỉnh...") -->
       <div id="customToneRow" class="sub-bar hidden">
         <input
           type="text"
@@ -117,7 +117,7 @@
         />
       </div>
 
-      <!-- Compact Glossary Panel (hidden by default) -->
+      <!-- Bảng thuật ngữ thu gọn (mặc định ẩn) -->
       <section id="glossaryPanel" class="glossary-panel hidden" aria-label="Từ điển thuật ngữ">
         <div class="glossary-grid">
           <div class="adv-card">
@@ -140,14 +140,14 @@
         </div>
       </section>
 
-      <!-- Subtle Internal Mode Ribbon -->
+      <!-- Dải báo chế độ nội bộ -->
       <div id="internalRibbon" class="internal-ribbon hidden">
         <strong>Chế độ Nội bộ đang bật (<span id="internalRibbonModel">TranslateGemma 12B</span>):</strong> Dữ liệu chỉ được xử lý trên máy chủ nội bộ, không gửi ra ngoài.
       </div>
 
-      <!-- VIEW 1: Two-Pane Text Translation Area -->
+      <!-- PHẦN 1: Dịch văn bản với hai khung -->
       <section id="textWorkspace" class="panes">
-        <!-- Source Pane -->
+        <!-- Khung bản gốc -->
         <div class="pane source-pane">
           <div class="pane-header">
             <div class="pane-title-group">
@@ -183,7 +183,7 @@
           </div>
         </div>
 
-        <!-- Target Pane -->
+        <!-- Khung bản dịch -->
         <div class="pane target-pane">
           <div class="pane-header">
             <div class="pane-title-group">
@@ -195,17 +195,17 @@
             </div>
           </div>
 
-          <!-- Alerts (Mismatch / PII / Fallback / Warnings / Errors) -->
+          <!-- Thông báo (chọn nhầm ngôn ngữ / dữ liệu cá nhân / dự phòng / cảnh báo / lỗi) -->
           <div id="alertStack" class="alert-stack"></div>
 
-          <div id="outputWrap" class="output-wrap">
+          <div class="output-wrap">
             <div id="outputPlaceholder" class="output-placeholder">
               Bản dịch sẽ hiển thị tại đây.
             </div>
             <div id="outputRaw" class="output-text hidden"></div>
           </div>
 
-          <!-- Compact Metadata Footer -->
+          <!-- Dòng thông tin ngắn ở cuối -->
           <div id="metaBar" class="meta-bar hidden">
             <span class="meta-item" id="metaMode"></span>
             <span class="meta-item" id="metaLatency"></span>
@@ -215,7 +215,7 @@
         </div>
       </section>
 
-      <!-- VIEW 2: Structure-Preserving Document Translation & Side-by-Side Comparison -->
+      <!-- PHẦN 2: Dịch tài liệu giữ cấu trúc và đối chiếu song song -->
       <section id="docWorkspace" class="doc-workspace hidden" aria-label="Dịch và đối chiếu tài liệu">
         <input
           type="file"
@@ -224,9 +224,9 @@
           accept=".pdf,.docx,.doc,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         />
 
-        <!-- Upload & Progress Card (shown before completion) -->
+        <!-- Thẻ tải file và tiến độ (hiện khi chưa xong) -->
         <div id="docUploadCard" class="doc-card">
-          <!-- Step 1: Dropzone -->
+          <!-- Bước 1: vùng thả file -->
           <div id="docDropzone" class="doc-dropzone" tabindex="0" role="button" aria-label="Chọn hoặc kéo thả tài liệu">
             <div class="doc-ext-badges">
               <span class="ext-pill pdf">PDF</span>
@@ -239,7 +239,7 @@
             </p>
           </div>
 
-          <!-- Step 2: Selected File & Progress -->
+          <!-- Bước 2: file đã chọn và tiến độ -->
           <div id="docActiveView" class="doc-active hidden">
             <div class="doc-file-row">
               <div class="doc-file-info">
@@ -254,7 +254,7 @@
 
             <div id="docAlertStack" class="doc-alerts"></div>
 
-            <!-- Live Progress Bar -->
+            <!-- Thanh tiến độ -->
             <div id="docProgressBox" class="doc-progress-box hidden">
               <div class="doc-progress-header">
                 <span id="docProgressLabel">Đang phân tích cấu trúc tài liệu...</span>
@@ -265,7 +265,7 @@
               </div>
             </div>
 
-            <!-- Action Buttons -->
+            <!-- Các nút bấm -->
             <div class="doc-actions">
               <button type="button" id="docCancelBtn" class="secondary-btn hidden">Hủy</button>
               <button type="button" id="docTranslateBtn" class="primary-btn">
@@ -275,9 +275,9 @@
           </div>
         </div>
 
-        <!-- Step 3: Side-by-Side Document Comparison Workspace (NO auto-download!) -->
+        <!-- Bước 3: đối chiếu tài liệu song song (KHÔNG tự tải file về!) -->
         <div id="docCompareView" class="doc-compare hidden">
-          <!-- Comparison Control Header -->
+          <!-- Thanh điều khiển phần đối chiếu -->
           <div class="compare-topbar">
             <div class="compare-file-summary">
               <span id="cmpExtBadge" class="ext-pill pdf">PDF</span>
@@ -293,7 +293,7 @@
             </div>
 
             <div class="compare-controls">
-              <!-- Zoom control (shown for PDF page layout view) -->
+              <!-- Phóng to, thu nhỏ (hiện khi xem trang PDF) -->
               <div id="cmpZoomGroup" class="zoom-group">
                 <button type="button" id="cmpZoomOutBtn" class="mini-btn" title="Thu nhỏ">−</button>
                 <span id="cmpZoomLabel" class="zoom-label">100%</span>
@@ -312,7 +312,7 @@
             </div>
           </div>
 
-          <!-- Shown while later pages are still being translated -->
+          <!-- Hiện khi các trang sau vẫn đang được dịch -->
           <div id="cmpProgressBox" class="doc-progress-box live-progress hidden" role="status">
             <div class="doc-progress-header">
               <span id="cmpProgressLabel">Đang dịch...</span>
@@ -328,7 +328,7 @@
 
           <div id="cmpAlertStack" class="doc-alerts"></div>
 
-          <!-- Visual Side-by-Side Layout (PDF rendered pages OR Word structured paper, synced scroll) -->
+          <!-- Hai bên song song (trang PDF hoặc trang giấy Word, cuộn cùng nhau) -->
           <div id="cmpVisualPanes" class="compare-panes">
             <div class="compare-pane">
               <div class="pane-header">
@@ -355,7 +355,7 @@
     </main>
   </div>
 
-  <!-- History Drawer -->
+  <!-- Ngăn lịch sử -->
   <aside id="historyDrawer" class="drawer hidden" aria-label="Lịch sử dịch">
     <div class="drawer-header">
       <h2>Lịch sử dịch gần đây</h2>
@@ -368,6 +368,6 @@
     <div id="historyList" class="history-list"></div>
   </aside>
 
-  <script src="/static/app.js?v=20261224"></script>
+  <script src="/static/app.js?v=20261225d"></script>
 </body>
 </html>

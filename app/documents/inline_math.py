@@ -1,8 +1,8 @@
-"""Keep inline formulas intact while the sentence around them is translated.
+"""Giữ nguyên công thức nằm trong câu khi câu xung quanh được dịch.
 
-PDF text extraction flattens `x` with subscript `l` into `xl`, which a model then misreads or
-rewrites as LaTeX. Each formula is replaced by a `{{m1}}` token (template variables are already
-preserved by the pipeline) and drawn again with its real subscripts and superscripts.
+Khi lấy chữ từ PDF, `x` có chỉ số dưới `l` bị dính thành `xl`, model sẽ đọc sai hoặc viết lại bằng
+LaTeX. Vì vậy mỗi công thức được thay bằng mã `{{m1}}` (hệ thống vốn đã giữ nguyên các biến mẫu)
+rồi được vẽ lại với chỉ số trên và dưới đúng như gốc.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ _MATH_FONT_RE = re.compile(
     r"Math|Symbol",
     re.IGNORECASE,
 )
-# Digits and signs set in the text font still belong to the formula they touch
+# Chữ số và dấu viết bằng font thường vẫn thuộc về công thức mà chúng chạm vào
 _MATH_FILLER_RE = re.compile(r"^[\d\s()\[\]{}=+\-−±×·.,;:/|<>≤≥ˆ˜¯^~*'′]+$")
 _NOTE_MARK_RE = re.compile(r"^[\d,*†‡§()（）\[\]]+$")
 _ACCENTS = {"ˆ": "\u0302", "˜": "\u0303", "¯": "\u0304", "˙": "\u0307"}
@@ -32,16 +32,16 @@ class InlineMath:
     plain: str
 
 
-# TeX's extension and blackboard fonts store their glyphs under ordinary letters
+# Font ký hiệu lớn và font chữ rỗng của TeX lưu hình vẽ dưới các chữ cái thường
 _CMEX_GLYPHS = str.maketrans("PXQYRZpqrs", "∑∑∏∏∫∫√√√√")
 _MSBM_GLYPHS = str.maketrans("RNZCQPH", "ℝℕℤℂℚℙℍ")
-# Punctuation, numbers and citations beside a formula belong to the sentence
+# Dấu câu, số và trích dẫn đứng cạnh công thức là của câu văn
 _AROUND_RE = re.compile(r"(?:[\s.,;:]|\[\d[\d,\s–-]*\])*")
 _NEGATED = {"=": "≠", "∈": "∉", "≡": "≢", "⊂": "⊄", "∃": "∄"}
 
 
 def _clean(text: str) -> str:
-    # TeX draws "not equal" as a slash followed by the sign it crosses out
+    # TeX vẽ dấu "khác" bằng một gạch chéo, theo sau là dấu bị gạch
     text = re.sub(r"\u0338\s*(.)", lambda m: _NEGATED.get(m.group(1), m.group(1)), text)
     text = re.sub(r"[ℝℕℤℂℚℙℍ]", lambda m: chr(0xE100 + "ℝℕℤℂℚℙℍ".index(m.group())), text)
     text = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", text.replace("ˆ", "\ue000")
@@ -63,7 +63,7 @@ def _baseline(span: dict[str, Any]) -> float:
 
 
 def _build(pieces: list[tuple[str, dict[str, Any]]], size: float, baseline: float) -> InlineMath:
-    """Render spans as markup, using size and height to find sub/superscripts."""
+    """Đổi các span thành HTML, dựa vào cỡ chữ và độ cao để tìm chỉ số trên/dưới."""
     levels: list[tuple[str, bool, str]] = []
     for text, span in pieces:
         font = str(span.get("font") or "")
@@ -82,7 +82,7 @@ def _build(pieces: list[tuple[str, dict[str, Any]]], size: float, baseline: floa
         else:
             levels.append((level, italic, text))
 
-    # An accent and its letter come in different fonts: move the accent to the letter's piece
+    # Dấu mũ và chữ của nó nằm ở hai font khác nhau: chuyển dấu sang phần của chữ
     for i in range(len(levels) - 1):
         level, italic, text = levels[i]
         if text.rstrip()[-1:] in _ACCENTS and levels[i + 1][2]:
@@ -99,7 +99,7 @@ def _build(pieces: list[tuple[str, dict[str, Any]]], size: float, baseline: floa
             continue
         if not level:
             cleaned = re.sub(r"\s*([∈∉=≠≤≥→])\s*", r" \1 ", cleaned)
-        body = html.escape(cleaned)
+        body = html.escape(cleaned, quote=False)
         if italic:
             body = re.sub(r"([^\W\d_][\u0300-\u036f]*)", r"<i>\1</i>", re.sub(r"&\w+;", _entity, body))
             body = body.replace("\ue010", "&lt;").replace("\ue011", "&gt;").replace("\ue012", "&amp;")
@@ -116,12 +116,12 @@ def _entity(match: re.Match[str]) -> str:
 def tokenize_spans(
     pieces: list[tuple[str, dict[str, Any]]], store: list[InlineMath]
 ) -> str:
-    """Join `(text, span)` pieces, replacing every formula by a token recorded in `store`."""
+    """Ghép các phần `(text, span)`, thay mỗi công thức bằng một mã lưu trong `store`."""
     if not pieces:
         return ""
     pieces = list(pieces)
     for i in range(1, len(pieces)):
-        # An accent starts slightly right of its letter, so sorting by x puts it after the letter
+        # Dấu mũ bắt đầu hơi lệch phải so với chữ, nên khi xếp theo x nó đứng sau chữ
         (before, letter), (mark, accent) = pieces[i - 1], pieces[i]
         if (
             mark.strip() in _ACCENTS
@@ -140,16 +140,15 @@ def tokenize_spans(
 
     kinds: list[str] = []
     for text, span in pieces:
-        if _is_math_font(span) and text.strip():
-            kinds.append("math")
-        elif _small(span) and _NOTE_MARK_RE.match(text.strip() or " "):
+        words = text.strip()
+        if words and (_is_math_font(span) or (_small(span) and _NOTE_MARK_RE.match(words))):
             kinds.append("math")
         elif _MATH_FILLER_RE.match(text) or (_small(span) and len(text.strip()) <= 4):
             kinds.append("filler")
         else:
             kinds.append("text")
 
-    # A word set as a subscript (`F` with `Vary-VIT-B`) belongs to the symbol before it
+    # Từ viết làm chỉ số dưới (`F` với `Vary-VIT-B`) thuộc về ký hiệu đứng trước
     for i in range(1, len(pieces)):
         text, span = pieces[i]
         symbol = pieces[i - 1][0].strip()
@@ -175,7 +174,7 @@ def tokenize_spans(
             out.extend(pieces[k][0] for k in (run or [i]))
             i = max(end, i + 1)
             continue
-        # Sentence punctuation and plain numbers beside the formula stay in the sentence
+        # Dấu câu và số thường cạnh công thức được để lại trong câu
         while (
             run
             and kinds[run[0]] == "filler"
@@ -187,7 +186,7 @@ def tokenize_spans(
         first = len(run)
         while first and kinds[run[first - 1]] == "filler" and not _small(pieces[run[first - 1]][1]):
             first -= 1
-        while first < len(run):  # `[`, `3`, `].` may be separate pieces of one citation
+        while first < len(run):  # `[`, `3`, `].` có thể là các mảnh rời của cùng một trích dẫn
             around = "".join(pieces[k][0] for k in run[first:])
             if _AROUND_RE.fullmatch(around):
                 tail.append(around)
@@ -196,7 +195,7 @@ def tokenize_spans(
             first += 1
         last_text, last_span = pieces[run[-1]]
         if kinds[run[-1]] == "filler" and (end_mark := re.search(r"[.,;:]\s*$", last_text)):
-            # `0.999).` ends the sentence: the full stop is not part of the formula
+            # `0.999).` kết thúc câu: dấu chấm không thuộc công thức
             tail.insert(0, end_mark.group(0))
             pieces[run[-1]] = (last_text[: end_mark.start()], last_span)
         raw = "".join(pieces[k][0] for k in run)
@@ -210,7 +209,7 @@ def tokenize_spans(
 
 
 def fraction(top: str, bottom: str, store: list[InlineMath]) -> str:
-    """Token for a stacked fraction whose two halves were extracted as separate texts."""
+    """Mã cho phân số mà tử và mẫu bị tách thành hai phần chữ riêng."""
     halves = []
     for text in (top.strip(), bottom.strip()):
         plain = restore(text, store, markup=False)
@@ -226,7 +225,7 @@ def is_math_span(span: dict[str, Any]) -> bool:
 
 
 def renumber(text: str, store: list[InlineMath]) -> tuple[str, list[InlineMath]]:
-    """Merge neighbouring formulas and number the tokens of one text from 1."""
+    """Gộp các công thức kề nhau và đánh số lại mã của một đoạn từ 1."""
     items = list(store)
     while match := _ADJACENT_TOKENS_RE.search(text):
         left, right = items[int(match.group(1)) - 1], items[int(match.group(3)) - 1]
@@ -247,7 +246,7 @@ def shift_tokens(text: str, offset: int) -> str:
 
 
 def restore(text: str, math: list[InlineMath], *, markup: bool) -> str:
-    """Put formulas back, as HTML (`markup=True`, `text` already escaped) or plain text."""
+    """Đặt lại công thức, dạng HTML (`markup=True`, `text` đã escape) hoặc chữ thuần."""
 
     def _put(match: re.Match[str]) -> str:
         index = int(match.group(1)) - 1

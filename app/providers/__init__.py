@@ -1,4 +1,4 @@
-"""Concrete translation provider adapters (Public LLM & Internal LLM)."""
+"""Các bộ kết nối model dịch (Public LLM và Internal LLM)."""
 
 from app.providers.base import (
     AllProvidersFailedError,

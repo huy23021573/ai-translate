@@ -1,4 +1,4 @@
-"""Tests for the Vietnamese messages shown when no provider could translate."""
+"""Test các thông báo tiếng Việt khi không nhà cung cấp nào dịch được."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import unittest
 import httpx
 from docx import Document
 
+from app.documents.options import TranslationOptions
 from app.documents.service import DocumentTranslationService
 from app.models.schemas import TranslateRequest
 from app.providers.base import AllProvidersFailedError, ProviderError
@@ -29,7 +30,12 @@ def _fail_with(provider, reason: str) -> None:
     async def translate(request):
         raise ProviderError("boom http://10.0.0.1", provider_name=provider.name, reason=reason)
 
+    async def translate_stream(request):
+        await translate(request)
+        yield
+
     provider.translate = translate
+    provider.translate_stream = translate_stream
 
 
 class TestReasonOfHttpErrors(unittest.IsolatedAsyncioTestCase):
@@ -78,14 +84,18 @@ class TestFailureMessages(unittest.IsolatedAsyncioTestCase):
         service, providers, _ = _build_service()
         _fail_with(providers["internal_llm"], reason)
         docs = DocumentTranslationService(service)
-        job = docs.start_job(_docx(*paragraphs), filename="a.docx", mode=mode)
+        job = docs.start_job(
+            _docx(*paragraphs),
+            filename="a.docx",
+            options=TranslationOptions(mode=mode),
+        )
         await job.task
         self.assertEqual(job.status, "failed")
         self.assertEqual(providers["public_llm"].calls, [])
         return job.error
 
     async def test_document_with_email_and_unreachable_server(self) -> None:
-        # One paragraph goes through the single-segment path, two through the batch path
+        # Một đoạn đi theo đường dịch từng đoạn, hai đoạn đi theo đường dịch theo lô
         for paragraphs in (
             ["Please write to alice@example.com today."],
             ["Please write to alice@example.com today.", "The meeting starts at nine."],

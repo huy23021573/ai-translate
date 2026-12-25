@@ -1,10 +1,11 @@
-"""Tests for mixed-language input: each part must be translated from its own language."""
+"""Test văn bản nhiều thứ tiếng: mỗi phần phải được dịch từ đúng ngôn ngữ của nó."""
 
 from __future__ import annotations
 
 import unittest
 
 from app.documents.batch_translator import BatchSegmentTranslator
+from app.documents.options import TranslationOptions
 from app.models.schemas import TranslateRequest
 from app.pipeline.chunker import smart_chunk_text
 from app.pipeline.lang_detect import resolve_segment_language, resolve_source_language
@@ -92,7 +93,7 @@ class TestMixedPipeline(unittest.IsolatedAsyncioTestCase):
                 out = "".join([e async for e in service.translate_stream(req)])
             else:
                 out = (await service.translate(req)).translated_text
-            # The echoing fake also triggers leak repair; only count the main calls
+            # Model giả lập lặp lại chữ gốc nên cũng kích hoạt bước sửa chữ sót; chỉ đếm các lần gọi chính
             calls = [c for c in providers["public_llm"].calls if "cjk_retry" not in c.metadata]
             self.assertEqual([c.source_lang for c in calls], ["en", "ja", "ko"])
             self.assertIn("Xin chào cả nhóm", out)
@@ -135,7 +136,10 @@ class TestMixedPipeline(unittest.IsolatedAsyncioTestCase):
             "Please check the report.", "明日の会議は十時です。", "Thank you for your help.",
             "会議の資料を確認します。", "Cảm ơn bạn rất nhiều!",
         ]
-        out, _ = await BatchSegmentTranslator(service).translate_segments(segments, mode="public")
+        out, _ = await BatchSegmentTranslator(service).translate_segments(
+            segments,
+            options=TranslationOptions(mode="public"),
+        )
         self.assertEqual([c.source_lang for c in provider.calls], ["en", "ja"])
         self.assertTrue(all(c.text.startswith("<seg") for c in provider.calls))
         self.assertEqual(out[4], segments[4])

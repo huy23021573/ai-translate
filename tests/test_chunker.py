@@ -1,4 +1,4 @@
-"""Tests for format preservation, smart chunking, and sliding context window."""
+"""Test giữ định dạng, chia văn bản và ngữ cảnh đi kèm."""
 
 from __future__ import annotations
 
@@ -6,25 +6,11 @@ import unittest
 
 from app.pipeline.chunker import (
     extract_tail_sentences,
-    mask_protected_tokens,
     smart_chunk_text,
-    unmask_protected_tokens,
 )
 
 
 class TestChunker(unittest.TestCase):
-    def test_mask_and_unmask_roundtrip(self) -> None:
-        source = (
-            "Hello {{user_name}}, visit https://example.com/docs and check "
-            "<b>`deployment.yaml`</b>.\n```python\nprint('ok')\n```"
-        )
-        masked = mask_protected_tokens(source)
-        self.assertNotIn("{{user_name}}", masked.text)
-        self.assertNotIn("https://example.com/docs", masked.text)
-        self.assertNotIn("print('ok')", masked.text)
-        restored = unmask_protected_tokens(masked.text, masked.placeholders)
-        self.assertEqual(restored, source)
-
     def test_short_text_returns_single_chunk(self) -> None:
         chunks = smart_chunk_text("One short sentence.", max_chars=200)
         self.assertEqual(len(chunks), 1)

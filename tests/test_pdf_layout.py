@@ -1,4 +1,4 @@
-"""Tests for PDF output: embedded fonts, two-column layout and captions."""
+"""Test PDF đầu ra: font nhúng, bố cục hai cột và chú thích."""
 
 from __future__ import annotations
 
@@ -14,13 +14,13 @@ from app.documents.pdf_translator import (
     _join_inline_fragments,
     translate_pdf_bytes,
 )
-from app.documents.word_copy import build_word_copy
+from app.documents.word_copy import build_word_from_pictures, iter_page_pictures
 
 JA = "本研究では数式の意味を扱うデータセットを構築し結果を"
 
 
 class _Translator:
-    """Returns a fixed Vietnamese text of roughly the source length."""
+    """Trả về đoạn tiếng Việt cố định dài xấp xỉ chữ gốc."""
 
     async def translate_segments(self, segments, **_kwargs):
         return ["Phân tích dữ liệu đã được xây dựng " * max(1, len(s) // 25) for s in segments], None
@@ -31,7 +31,7 @@ def _two_column_page():
     page = doc.new_page(width=595, height=842)
     for x in (57, 308):
         for n in range(8):
-            # First line indented, one line sticking out, as in justified Japanese text
+            # Dòng đầu thụt vào, một dòng nhô ra, như tiếng Nhật căn đều hai bên
             indent = 10 if n == 0 else 0
             page.insert_text((x + indent, 100 + 15 * n), JA[: 22 if n else 21], fontsize=10, fontname="japan")
     page.insert_text((57, 400), "表 2", fontsize=9, fontname="japan")
@@ -72,7 +72,7 @@ class TestPdfLayout(unittest.IsolatedAsyncioTestCase):
     def test_word_copy_has_one_fixed_picture_per_page(self) -> None:
         source = _two_column_page()
         source.new_page(width=842, height=595)
-        word = docx.Document(io.BytesIO(build_word_copy(source.tobytes())))
+        word = docx.Document(io.BytesIO(build_word_from_pictures(list(iter_page_pictures(source.tobytes())))))
         xml = word.element.xml
         self.assertEqual(xml.count("<wp:anchor "), 2)
         self.assertNotIn("<wp:inline", xml)
@@ -96,7 +96,7 @@ class TestPdfLayout(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Phân tích dữ liệu đã được xây dựng", " ".join(doc[0].get_text().split("\n")))
         self.assertNotIn("\u00a0", doc[0].get_text())
         self.assertLess(len(out), 400_000)
-        # Word fails on MuPDF's full-font character map, so only used characters are listed
+        # Word không đọc được bảng ký tự đầy đủ của MuPDF, nên chỉ liệt kê các ký tự có dùng
         for xref in range(1, doc.xref_length()):
             if "doc-" in doc.xref_get_key(xref, "BaseFont")[1] or "Arial" in doc.xref_get_key(
                 xref, "BaseFont"

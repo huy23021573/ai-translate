@@ -1,1 +1,1 @@
-"""FastAPI HTTP & SSE endpoints."""
+"""Các endpoint HTTP và SSE của FastAPI."""

@@ -1,1 +1,1 @@
-"""Routing engine, PII guard, and circuit breaker."""
+"""Chọn đường đi, quét dữ liệu cá nhân và ngắt mạch."""

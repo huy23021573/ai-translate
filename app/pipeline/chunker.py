@@ -1,23 +1,23 @@
-"""Format preservation (mask/unmask) and smart chunking with sliding context window.
+"""Giữ định dạng và chia văn bản thành từng phần, có kèm ngữ cảnh của phần trước.
 
-Protects:
-- Fenced code blocks (` ```...``` `)
-- Inline code (`` `...` ``)
-- Template variables (`{{var}}`, `${var}`)
-- HTML tags (`<b>`, `</a>`, `<br/>`, ...)
-- URLs (`https://...`, `http://...`)
+Những gì được bảo vệ:
+- Khối code (` ```...``` `)
+- Code trong câu (`` `...` ``)
+- Biến mẫu (`{{var}}`, `${var}`)
+- Thẻ HTML (`<b>`, `</a>`, `<br/>`, ...)
+- URL (`https://...`, `http://...`)
 
-Splits long texts cleanly by paragraph -> line -> sentence (supporting both Latin
-`.`/`!`/`?` and CJK `。`/`！`/`？`), never splitting inside fenced code blocks or
-mid-sentence when a sentence fits within `max_chars`.
+Văn bản dài được chia theo đoạn -> dòng -> câu (nhận cả dấu câu Latin `.`/`!`/`?`
+và CJK `。`/`！`/`？`), không bao giờ cắt giữa khối code, cũng không cắt giữa câu
+khi câu còn vừa `max_chars`.
 """
 
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
-# Matches protected segments in priority order (fenced code blocks first).
+# Khớp các phần được bảo vệ theo thứ tự ưu tiên (khối code trước).
 _PROTECTED_RE = re.compile(
     r"(?P<fenced>```[\s\S]*?```)"
     r"|(?P<inline>`[^`\n]+`)"
@@ -26,14 +26,8 @@ _PROTECTED_RE = re.compile(
     r"|(?P<html></?[a-zA-Z][a-zA-Z0-9\-]*(?:\s+[^<>]*)?/?>)"
 )
 
-# Sentence boundary matcher supporting English and CJK punctuation.
+# Tìm ranh giới câu theo dấu câu tiếng Anh và CJK.
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?。！？])\s+|(?<=[。！？])(?=\S)")
-
-
-@dataclass(slots=True)
-class MaskedDocument:
-    text: str
-    placeholders: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -42,59 +36,31 @@ class TextChunk:
     text: str
     previous_context: str | None = None
     is_code_only: bool = False
-    # Whitespace between the previous chunk and this one in the source text
+    # Khoảng trắng giữa phần trước và phần này trong văn bản gốc
     separator: str = ""
     lang: str = ""
     is_passthrough: bool = False
     is_reference: bool = False
 
 
-def mask_protected_tokens(text: str) -> MaskedDocument:
-    """Replace code blocks, inline code, template vars, URLs, and HTML tags with placeholders.
-
-    Useful for NMT engines that might otherwise translate variable names or break markup.
-    """
-    placeholders: dict[str, str] = {}
-    counter = 0
-
-    def _repl(match: re.Match[str]) -> str:
-        nonlocal counter
-        token = f"__FMT_{counter}__"
-        counter += 1
-        placeholders[token] = match.group(0)
-        return token
-
-    masked = _PROTECTED_RE.sub(_repl, text)
-    return MaskedDocument(text=masked, placeholders=placeholders)
-
-
-def unmask_protected_tokens(text: str, placeholders: dict[str, str]) -> str:
-    """Restore placeholders back to their original formatted content."""
-    restored = text
-    for token, original in placeholders.items():
-        restored = restored.replace(token, original)
-    return restored
-
-
 def extract_protected_fragments(text: str) -> list[str]:
-    """Return list of all protected fragments (code blocks, `{{var}}`, URLs, HTML tags)."""
+    """Trả về mọi phần được bảo vệ (khối code, `{{var}}`, URL, thẻ HTML)."""
     return [match.group(0) for match in _PROTECTED_RE.finditer(text)]
 
 
 def split_sentences(text: str) -> list[str]:
-    """Split text into sentences for EN and CJK while keeping delimiters attached."""
+    """Tách văn bản thành câu cho tiếng Anh và CJK, giữ dấu câu đi kèm."""
     stripped = text.strip()
     if not stripped:
         return []
-    parts = [p.strip() for p in _SENTENCE_SPLIT_RE.split(stripped) if p.strip()]
-    return parts
+    return [p.strip() for p in _SENTENCE_SPLIT_RE.split(stripped) if p.strip()]
 
 
 def extract_tail_sentences(text: str, count: int = 3) -> str:
-    """Extract the last `count` sentences from a chunk for sliding window context."""
+    """Lấy `count` câu cuối của một phần để làm ngữ cảnh cho phần sau."""
     if count <= 0 or not text.strip():
         return ""
-    # Exclude fenced code blocks from context tail to keep prompt compact.
+    # Bỏ khối code khỏi ngữ cảnh để prompt gọn.
     without_code = re.sub(r"```[\s\S]*?```", " ", text).strip()
     sentences = split_sentences(without_code)
     if not sentences:
@@ -103,7 +69,7 @@ def extract_tail_sentences(text: str, count: int = 3) -> str:
 
 
 def _split_into_atomic_blocks(text: str) -> list[str]:
-    """Split text by paragraphs while keeping every fenced code block intact."""
+    """Tách văn bản theo đoạn, giữ nguyên vẹn từng khối code."""
     segments: list[str] = []
     fenced_re = re.compile(r"(```[\s\S]*?```)")
     pos = 0
@@ -124,7 +90,7 @@ def _split_into_atomic_blocks(text: str) -> list[str]:
 
 
 def _split_oversized_paragraph(para: str, max_chars: int) -> list[str]:
-    """Break an oversized paragraph by lines, then by sentence, never mid-sentence unless unavoidable."""
+    """Chia đoạn quá dài theo dòng, rồi theo câu; chỉ cắt giữa câu khi không còn cách nào khác."""
     if len(para) <= max_chars:
         return [para]
 
@@ -157,7 +123,7 @@ def _split_by_sentences(text: str, max_chars: int) -> list[str]:
     if len(sentences) <= 1:
         if len(text) <= max_chars:
             return [text]
-        # Hard fallback: split on whitespace if a single sentence exceeds max_chars.
+        # Cách cuối cùng: cắt theo khoảng trắng nếu một câu dài hơn max_chars.
         words = text.split(" ")
         if len(words) <= 1:
             return [text[i : i + max_chars] for i in range(0, len(text), max_chars)]
@@ -195,7 +161,7 @@ def _is_single_fence(text: str) -> bool:
 
 
 def _restore_source_spans(source: str, pieces: list[str]) -> list[tuple[str, str]]:
-    """Map pieces back to `(separator, exact source text)` so line breaks are never altered."""
+    """Khớp các mảnh về `(khoảng cách, chữ gốc chính xác)` để không làm đổi chỗ xuống dòng."""
     spans: list[tuple[str, str]] = []
     pos = 0
     for piece in pieces:
@@ -218,7 +184,7 @@ def smart_chunk_text(
     max_chars: int = 2000,
     context_sentences: int = 3,
 ) -> list[TextChunk]:
-    """Chunk text intelligently with sliding `previous_context` and code preservation."""
+    """Chia văn bản, kèm `previous_context` của phần trước và giữ nguyên code."""
     stripped = text.strip()
     if not stripped:
         return []
@@ -234,7 +200,7 @@ def smart_chunk_text(
     for block in blocks:
         is_fenced = block.startswith("```") and block.endswith("```")
         if is_fenced:
-            # Flush prose buffer, then attach code block if small or keep standalone if huge.
+            # Ghi phần văn đang chờ, rồi gắn khối code nếu nhỏ hoặc để riêng nếu quá lớn.
             if current and len(current) + 2 + len(block) <= max_chars:
                 current = f"{current}\n\n{block}"
             else:

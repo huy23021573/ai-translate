@@ -1,4 +1,4 @@
-# Python bytecode & virtual environments
+# File biên dịch của Python và môi trường ảo
 __pycache__/
 *.py[cod]
 *$py.class
@@ -8,7 +8,7 @@ __pycache__/
 venv/
 env/
 
-# Test, typecheck & linter caches
+# Cache của test và công cụ kiểm tra code
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
@@ -16,23 +16,23 @@ env/
 htmlcov/
 .paddlex_cache/
 
-# Packaging & build artifacts
+# File đóng gói
 build/
 dist/
 *.egg-info/
 
-# Local secrets & environment files (keep .env.example tracked)
+# Khóa bí mật và file môi trường trên máy (vẫn lưu .env.example)
 .env
 .env.*
 !.env.example
 
-# IDE & OS metadata
+# File của IDE và hệ điều hành
 .vscode/
 .idea/
 .DS_Store
 Thumbs.db
 
-# Runtime logs & temp files
+# Nhật ký và file tạm khi chạy
 *.log
 tmp/
 temp/

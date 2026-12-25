@@ -1,17 +1,16 @@
-"""PaddlePaddle Document Layout Analysis (`PP-DocLayout`) & Scanned-PDF OCR (`PP-OCR`) engine.
+"""Phân tích bố cục tài liệu bằng Paddle (`PP-DocLayout`) và đọc chữ PDF scan (`PP-OCR`).
 
-Hybrid architecture for Cloud-grade local PDF structure preservation:
-1. `PP-DocLayout` (via `paddleocr.LayoutDetection`) inspects the rendered page visually in RAM
-   (zero temp files on disk!) to detect exact bounding coordinates & reading order of:
-   - `title` / `text` / `header_footer` blocks (isolating multi-column magazine/academic layouts)
-   - `table` regions
-   - `protected` regions (`formula`, `chart`, `figure`, `image`, `seal`, `page_number`) that must
-     NEVER be overwritten or merged into surrounding prose.
-2. For digital PDFs, `pdf_translator.py` fuses these visual layout regions with `PyMuPDF`'s exact
-   vector glyph coordinates, font sizes, bold/italic weights, and `#RRGGBB` colors.
-3. For scanned / image-only PDF pages (0 vector text spans), `PaddleOCR` (`PP-OCRv5`) automatically
-   recognizes text lines, groups them into coherent layout paragraphs, samples local paper
-   background & ink colors, and enables seamless in-place translation of scanned documents.
+Cách kết hợp để giữ cấu trúc PDF ngay trên máy:
+1. `PP-DocLayout` (qua `paddleocr.LayoutDetection`) nhìn trang đã vẽ trong RAM
+   (không ghi file tạm ra đĩa!) để tìm tọa độ và thứ tự đọc của:
+   - khối `title` / `text` / `header_footer` (tách riêng các cột của tạp chí, bài báo)
+   - vùng `table`
+   - vùng `protected` (`formula`, `chart`, `figure`, `image`, `seal`, `page_number`), KHÔNG BAO GIỜ
+     được ghi đè hay gộp vào đoạn văn xung quanh.
+2. Với PDF có chữ, `pdf_translator.py` kết hợp các vùng này với tọa độ chữ, cỡ chữ,
+   độ đậm/nghiêng và màu `#RRGGBB` chính xác từ `PyMuPDF`.
+3. Với PDF scan hoặc chỉ có ảnh, `PaddleOCR` (`PP-OCRv5`) tự đọc các dòng chữ, gom thành đoạn,
+   lấy màu giấy và màu mực quanh đó, để dịch ngay tại chỗ trên bản scan.
 """
 
 from __future__ import annotations
@@ -26,13 +25,13 @@ from typing import Any, Literal
 from app.core.config import PaddleLayoutSettings
 from app.documents.batch_translator import is_translatable_segment
 
-# Store PaddleX / PP-DocLayout cached weights inside `<project_root>/.paddlex_cache`
-# so offline servers, restricted service accounts, and sandboxes work out of the box.
+# Lưu model PaddleX / PP-DocLayout trong `<thư mục dự án>/.paddlex_cache`
+# để máy chủ không có mạng hoặc tài khoản bị giới hạn quyền vẫn chạy được ngay.
 _DEFAULT_LOCAL_PDX_CACHE = str(Path(__file__).resolve().parents[2] / ".paddlex_cache")
 os.environ.setdefault("PADDLE_PDX_CACHE_HOME", _DEFAULT_LOCAL_PDX_CACHE)
-# Skip PaddleX's 5-second remote model-hoster ping on startup / offline LAN servers
+# Bỏ bước kiểm tra kho model 5 giây của PaddleX khi khởi động / khi không có mạng
 os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
-# Avoid Paddle 3.3 Windows CPU PIR + oneDNN `ConvertPirAttribute2RuntimeAttribute` crash
+# Tránh lỗi `ConvertPirAttribute2RuntimeAttribute` của Paddle 3.3 (PIR + oneDNN) trên CPU Windows
 os.environ.setdefault("FLAGS_use_mkldnn", "0")
 
 logger = logging.getLogger("hybrid_translate")
@@ -97,13 +96,13 @@ class PaddleLayoutRegion:
     region_id: int
     kind: RegionKind
     label: str
-    rect: Any  # pymupdf.Rect in PDF page point coordinates
+    rect: Any  # pymupdf.Rect theo tọa độ điểm của trang PDF
     score: float
 
 
 @dataclass(slots=True)
 class ScannedOcrBlock:
-    rect: Any  # pymupdf.Rect in PDF page point coordinates
+    rect: Any  # pymupdf.Rect theo tọa độ điểm của trang PDF
     text: str
     font_size: float
     is_bold: bool
@@ -122,7 +121,7 @@ _OCR_UNAVAILABLE = False
 
 
 def is_paddle_available() -> bool:
-    """Return True if `paddle` and `paddleocr` are importable in the current environment."""
+    """True nếu môi trường hiện tại dùng được `paddle` và `paddleocr`."""
     try:
         import paddle  # noqa: F401
         import paddleocr  # noqa: F401
@@ -149,7 +148,7 @@ def _get_layout_detector(model_name: str) -> Any | None:
             except TypeError:
                 detector = LayoutDetection(model_name=key)
             except Exception:
-                # Fallback to PaddleOCR's default built-in PP-DocLayout model if alias differs
+                # Dùng model PP-DocLayout có sẵn của PaddleOCR nếu tên model không khớp
                 detector = LayoutDetection(enable_mkldnn=False)
             _LAYOUT_MODELS[key] = detector
             return detector
@@ -184,7 +183,7 @@ def _get_ocr_engine(source_lang: str) -> Any | None:
             from paddleocr import PaddleOCR
 
             try:
-                # Fast CPU PP-OCRv5 mobile pipeline (~8.5x faster than server/medium on CPU)
+                # Bộ PP-OCRv5 mobile chạy nhanh trên CPU (nhanh hơn bản server/medium khoảng 8,5 lần)
                 if source_lang in {"auto", "en", "zh-CN", "ja"}:
                     engine = PaddleOCR(
                         text_detection_model_name="PP-OCRv5_mobile_det",
@@ -203,7 +202,7 @@ def _get_ocr_engine(source_lang: str) -> Any | None:
                         enable_mkldnn=False,
                     )
             except TypeError:
-                # PaddleOCR 2.x compatibility signature
+                # Cách gọi tương thích với PaddleOCR 2.x
                 engine = PaddleOCR(
                     use_angle_cls=False,
                     lang=ocr_lang,
@@ -219,7 +218,7 @@ def _get_ocr_engine(source_lang: str) -> Any | None:
 
 
 def render_page_rgb_array(page: Any, dpi: int = 144) -> tuple[Any, float, float]:
-    """Render `pymupdf.Page` to an in-memory `(H, W, 3)` RGB numpy array + `(scale_x, scale_y)`."""
+    """Vẽ `pymupdf.Page` thành mảng RGB `(H, W, 3)` trong bộ nhớ, kèm `(scale_x, scale_y)`."""
     import numpy as np
 
     safe_dpi = max(72, min(220, dpi))
@@ -231,7 +230,7 @@ def render_page_rgb_array(page: Any, dpi: int = 144) -> tuple[Any, float, float]
 
 
 def _parse_layout_boxes_from_result(raw_output: Any) -> list[dict[str, Any]]:
-    """Normalize box dicts across PaddleOCR 3.x / PaddleX output wrappers."""
+    """Đưa dữ liệu khung của PaddleOCR 3.x / PaddleX về cùng một dạng."""
     extracted: list[dict[str, Any]] = []
     if raw_output is None:
         return extracted
@@ -264,7 +263,7 @@ def detect_page_layout_sync(
     *,
     pre_rendered: tuple[Any, float, float] | None = None,
 ) -> list[PaddleLayoutRegion]:
-    """Run Paddle `PP-DocLayout` synchronously on one PDF page (intended for `asyncio.to_thread`)."""
+    """Chạy `PP-DocLayout` cho một trang PDF (nên gọi qua `asyncio.to_thread`)."""
     if not settings.enabled:
         return []
 
@@ -278,7 +277,7 @@ def detect_page_layout_sync(
         rgb, scale_x, scale_y = pre_rendered or render_page_rgb_array(
             page, dpi=settings.render_dpi
         )
-        # PaddleCV expects BGR channel ordering
+        # PaddleCV cần thứ tự màu BGR
         bgr = rgb[:, :, ::-1].copy()
         try:
             raw_out = detector.predict(bgr, batch_size=1, layout_nms=True)
@@ -326,7 +325,7 @@ def detect_page_layout_sync(
 def _sample_region_colors(
     rgb: Any, px0: int, py0: int, px1: int, py1: int
 ) -> tuple[tuple[float, float, float], str]:
-    """Estimate background fill `(r, g, b)` in `0..1` and text ink `#rrggbb` from image patch."""
+    """Ước lượng màu nền `(r, g, b)` trong `0..1` và màu mực `#rrggbb` từ một mảnh ảnh."""
     import numpy as np
 
     h, w, _ = rgb.shape
@@ -339,7 +338,7 @@ def _sample_region_colors(
     if patch.size == 0:
         return (1.0, 1.0, 1.0), "#111111"
 
-    # Border pixels around the box represent the local paper/card background color
+    # Các điểm ảnh ở viền khung cho biết màu nền giấy tại chỗ đó
     border_pixels = np.concatenate(
         [
             patch[0, :, :],
@@ -356,7 +355,7 @@ def _sample_region_colors(
         round(float(bg_med[2]) / 255.0, 4),
     )
 
-    # Foreground ink pixels: pixels with highest Euclidean distance from background median
+    # Điểm ảnh của mực: những điểm khác màu nền nhiều nhất
     flat = patch.reshape(-1, 3).astype(np.float32)
     dists = np.linalg.norm(flat - bg_med.astype(np.float32), axis=1)
     max_dist = float(np.max(dists)) if dists.size else 0.0
@@ -373,12 +372,12 @@ def _sample_region_colors(
 
 
 def _parse_ocr_lines(raw_ocr: Any) -> list[tuple[tuple[float, float, float, float], str, float]]:
-    """Normalize OCR output into `((xmin, ymin, xmax, ymax), text, score)` across PaddleOCR 3.x & 2.x."""
+    """Đưa kết quả OCR của PaddleOCR 3.x và 2.x về dạng `((xmin, ymin, xmax, ymax), text, score)`."""
     lines: list[tuple[tuple[float, float, float, float], str, float]] = []
     if not raw_ocr:
         return lines
 
-    # PaddleOCR 3.x `predict()` format: list of result dicts with `rec_texts`, `rec_scores`, `rec_boxes`/`dt_polys`
+    # Dạng `predict()` của PaddleOCR 3.x: danh sách dict có `rec_texts`, `rec_scores`, `rec_boxes`/`dt_polys`
     first = raw_ocr[0] if isinstance(raw_ocr, list) and raw_ocr else None
     if isinstance(first, dict) or hasattr(first, "get"):
         for res in raw_ocr:
@@ -407,7 +406,7 @@ def _parse_ocr_lines(raw_ocr: Any) -> list[tuple[tuple[float, float, float, floa
                 lines.append((bbox, s_txt, sc))
         return lines
 
-    # PaddleOCR 2.x `ocr()` format: `[[ [ [[x1,y1],...], (text, score) ], ... ]]`
+    # Dạng `ocr()` của PaddleOCR 2.x: `[[ [ [[x1,y1],...], (text, score) ], ... ]]`
     page_items = raw_ocr[0] if (isinstance(raw_ocr, list) and raw_ocr and isinstance(raw_ocr[0], list)) else raw_ocr
     for entry in page_items or []:
         if not isinstance(entry, (list, tuple)) or len(entry) < 2:
@@ -433,7 +432,7 @@ def extract_scanned_page_ocr_sync(
     source_lang: str = "auto",
     pre_rendered: tuple[Any, float, float] | None = None,
 ) -> list[ScannedOcrBlock]:
-    """Recognize & group text blocks on a scanned/image-only PDF page using `PaddleOCR` + `PP-DocLayout`."""
+    """Đọc và gom các khối chữ trên trang PDF scan bằng `PaddleOCR` + `PP-DocLayout`."""
     if not settings.enabled or not settings.ocr_scanned_pdf:
         return []
 
@@ -463,7 +462,7 @@ def extract_scanned_page_ocr_sync(
     p_x0 = float(page.rect.x0)
     p_y0 = float(page.rect.y0)
 
-    # Convert OCR pixel boxes to PDF point coordinates & match to PP-DocLayout paragraph boxes
+    # Đổi khung OCR từ điểm ảnh sang tọa độ PDF và khớp với khung đoạn văn của PP-DocLayout
     text_regions = [
         reg for reg in layout_regions if reg.kind in {"title", "text", "header_footer"}
     ]
@@ -484,7 +483,7 @@ def extract_scanned_page_ocr_sync(
         cx = (r_pt.x0 + r_pt.x1) * 0.5
         cy = (r_pt.y0 + r_pt.y1) * 0.5
 
-        # Skip OCR noise inside protected formula/chart/seal regions unless inside a text/caption region
+        # Bỏ chữ OCR nhiễu trong vùng công thức/biểu đồ/con dấu, trừ khi nằm trong vùng chữ hoặc chú thích
         best_reg: PaddleLayoutRegion | None = None
         best_area = float("inf")
         for reg in text_regions:
@@ -514,7 +513,7 @@ def extract_scanned_page_ocr_sync(
     if not ocr_items:
         return []
 
-    # Group OCR lines by shared PP-DocLayout paragraph region (or keep individual lines inside tables/unboxed)
+    # Gom các dòng OCR cùng một vùng đoạn văn (dòng trong bảng hoặc ngoài khung thì để riêng)
     by_region: dict[int, list[dict[str, Any]]] = {}
     unboxed: list[dict[str, Any]] = []
     for it in ocr_items:
@@ -529,7 +528,7 @@ def extract_scanned_page_ocr_sync(
         items.sort(key=lambda x: (round(x["rect"].y0, 1), round(x["rect"].x0, 1)))
         grouped.append((items, items[0]["reg"]))
 
-    # Merge vertically contiguous same-column unboxed OCR lines
+    # Gộp các dòng OCR ngoài khung nằm sát nhau theo chiều dọc trong cùng cột
     unboxed.sort(key=lambda x: (round(x["rect"].y0, 1), round(x["rect"].x0, 1)))
     open_cols: list[list[dict[str, Any]]] = []
     for it in unboxed:

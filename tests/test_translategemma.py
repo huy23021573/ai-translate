@@ -1,4 +1,4 @@
-"""Tests for TranslateGemma 12B native prompting, glossary locking, and Qwen3-14B comparison."""
+"""Test prompt riêng của TranslateGemma 12B, khóa thuật ngữ và so sánh với Qwen3-14B."""
 
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ class TestTranslateGemmaAndComparison(unittest.IsolatedAsyncioTestCase):
             prompt,
         )
         self.assertIn("Produce only the Vietnamese translation", prompt)
-        # Google TranslateGemma requires two blank lines (\n\n\n) before payload and NO XML wrapper
+        # Google TranslateGemma cần hai dòng trống (\n\n\n) trước văn bản và KHÔNG bọc XML
         self.assertIn("into Vietnamese:\n\n\n我们在一棵大树下休息。", prompt)
         self.assertNotIn("<source_text>", prompt)
 
@@ -52,7 +52,7 @@ class TestTranslateGemmaAndComparison(unittest.IsolatedAsyncioTestCase):
             do_not_translate=["ProjectX"],
         )
         self.assertEqual(len(token_map), 2)
-        # Code span `main` and URL path `/pipeline` must remain untouched
+        # Code `main` và đường dẫn URL `/pipeline` phải giữ nguyên
         self.assertIn("`main`", masked)
         self.assertIn("https://projectx.io/pipeline", masked)
         self.assertNotIn("deployment pipeline", masked)
@@ -75,10 +75,10 @@ class TestTranslateGemmaAndComparison(unittest.IsolatedAsyncioTestCase):
             body = json.loads(req.content.decode("utf-8"))
             captured_payloads.append(body)
             user_msg = body["messages"][0]["content"]
-            # Extract masked payload after the two blank lines
+            # Lấy phần chữ đã che nằm sau hai dòng trống
             payload_text = user_msg.split("\n\n\n", 1)[1]
             if body.get("stream"):
-                # Deliberately split `ZXK00Q` and `ZXK01Q` across SSE chunk boundaries!
+                # Cố ý cắt `ZXK00Q` và `ZXK01Q` qua ranh giới giữa hai mẩu SSE!
                 sse_lines = [
                     'data: {"choices":[{"delta":{"content":"Vui lòng kiểm tra ZXK"}}]}\n\n',
                     'data: {"choices":[{"delta":{"content":"00Q của Z"}}]}\n\n',
@@ -120,12 +120,12 @@ class TestTranslateGemmaAndComparison(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(res.model_name, "translategemma:12b")
             self.assertIn("luồng triển khai", res.translated_text)
             self.assertIn("ProjectX", res.translated_text)
-            # Single `user` role ONLY (no `system` role and no `reasoning_effort`)
+            # CHỈ có một vai `user` (không có vai `system` và không có `reasoning_effort`)
             self.assertEqual(len(captured_payloads[0]["messages"]), 1)
             self.assertEqual(captured_payloads[0]["messages"][0]["role"], "user")
             self.assertNotIn("reasoning_effort", captured_payloads[0])
 
-            # Test streaming token restoration without leaking partial `ZXK...`
+            # Test trả lại thuật ngữ khi stream mà không lộ mẩu `ZXK...` dở dang
             deltas: list[str] = []
             async for d in provider.translate_stream(req):
                 if d.text:
@@ -156,7 +156,7 @@ class TestTranslateGemmaAndComparison(unittest.IsolatedAsyncioTestCase):
                         "usage": {"prompt_tokens": 18, "completion_tokens": 10},
                     },
                 )
-            # Qwen3-14B verifies system+user roles & reasoning_effort="none"
+            # Với Qwen3-14B, kiểm tra vai system+user và reasoning_effort="none"
             assert len(body["messages"]) == 2
             assert body.get("reasoning_effort") == "none"
             return httpx.Response(
@@ -192,7 +192,7 @@ class TestTranslateGemmaAndComparison(unittest.IsolatedAsyncioTestCase):
                 metrics=MetricsCollector(),
             )
 
-            # 1. Before `ollama pull translategemma:12b`: automatically falls back to `qwen3:14b` internally!
+            # 1. Trước khi `ollama pull translategemma:12b`: tự chuyển sang `qwen3:14b` trong nội bộ!
             r_fallback = await service.translate(
                 TranslateRequest(
                     text="The contract takes effect immediately upon signature.",
@@ -205,10 +205,10 @@ class TestTranslateGemmaAndComparison(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(r_fallback.model_used, "qwen3:14b")
             self.assertIn("Qwen3 14B", r_fallback.translated_text)
-            # Zero leakage to public_llm!
+            # Không có gì lọt ra public_llm!
             self.assertEqual(len(public_fake.calls), 0)
 
-            # 2. Once `translategemma:12b` is pulled: comparing both models on the EXACT same text works without cache collision!
+            # 2. Sau khi đã tải `translategemma:12b`: so sánh hai model trên CÙNG văn bản mà cache không lẫn nhau!
             translategemma_installed = True
             same_sentence = "Party A shall indemnify Party B against all direct damages."
 

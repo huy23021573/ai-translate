@@ -1,14 +1,14 @@
-"""Layout-preserving PDF translator powered by PyMuPDF (`pymupdf`).
+"""Dịch PDF giữ nguyên bố cục, dựa trên PyMuPDF (`pymupdf`).
 
-Preserves:
-- Table grids & multi-column layouts: isolates table cells via `page.find_tables()`,
-  vector border lines (`page.get_drawings()`), and intra-line horizontal span-gap splitting
-  so adjacent columns NEVER merge or collapse to the left
-- Cell & heading alignment (`left`, `center`, `right`) computed relative to table cells or page margins
-- Borders, background fills, charts, vector graphics, and images
-  (`PDF_REDACT_IMAGE_NONE` + `PDF_REDACT_LINE_ART_NONE` with `fill=False`)
-- Dominant font size, bold/italic weight, serif/sans/monospace family feel, and text color
-- Full Unicode rendering for `vi`, `en`, `ja`, `ko`, `zh-CN`, `zh-TW` with automatic box-fit scaling
+Những gì được giữ:
+- Lưới bảng và bố cục nhiều cột: tách ô bằng `page.find_tables()`, đường kẻ
+  (`page.get_drawings()`) và khoảng trống giữa các span trong dòng,
+  để các cột cạnh nhau KHÔNG BAO GIỜ dính vào nhau hay dồn sang trái
+- Căn lề ô và tiêu đề (`left`, `center`, `right`) tính theo ô bảng hoặc lề trang
+- Đường viền, màu nền, biểu đồ, hình vector và ảnh
+  (`PDF_REDACT_IMAGE_NONE` + `PDF_REDACT_LINE_ART_NONE` với `fill=False`)
+- Cỡ chữ chính, đậm/nghiêng, kiểu font có chân/không chân/đơn cách và màu chữ
+- Hiển thị đủ Unicode cho `vi`, `en`, `ja`, `ko`, `zh-CN`, `zh-TW`, tự thu nhỏ cho vừa khung
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ import re
 import sys
 import unicodedata
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
@@ -46,6 +46,8 @@ from app.documents.inline_math import (
     shift_tokens,
     tokenize_spans,
 )
+from app.documents.inline_tags import bold_pieces, close_tags, strip_tags, tag_ranges
+from app.documents.options import TranslationOptions
 from app.documents.paddle_layout import (
     PaddleLayoutRegion,
     ScannedOcrBlock,
@@ -53,7 +55,8 @@ from app.documents.paddle_layout import (
     extract_scanned_page_ocr_sync,
     render_page_rgb_array,
 )
-from app.models.schemas import SourceLang, TargetLang, TranslationMode
+from app.documents.page_text import find_erased_letters, read_page_text
+from app.models.schemas import SourceLang
 from app.pipeline.academic import is_academic, reference_flags, resolve_document_tone
 
 _CJK_CHAR_RE = re.compile(
@@ -62,9 +65,9 @@ _CJK_CHAR_RE = re.compile(
 _BULLET_START_RE = re.compile(r"^\s*(?:[•●▪◦\-–—*]|\d+[.)]|[a-zA-Z][.)])\s+")
 
 
-# One real font family per category: `(regular, bold, italic, bold-italic)` by preference.
-# Without an explicit file MuPDF mixes a base font with a second one for Vietnamese accents,
-# which some PDF viewers fail to draw.
+# Mỗi loại dùng một họ font thật: `(thường, đậm, nghiêng, đậm nghiêng)` theo thứ tự ưu tiên.
+# Nếu không chỉ rõ file, MuPDF ghép font chính với một font thứ hai cho dấu tiếng Việt,
+# và một số phần mềm đọc PDF không vẽ được.
 _FONT_FILES: dict[str, tuple[tuple[str, str, str, str], ...]] = {
     "sans": (
         ("arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf"),
@@ -96,7 +99,7 @@ _FONT_FILES: dict[str, tuple[tuple[str, str, str, str], ...]] = {
 
 @lru_cache(maxsize=1)
 def _find_font_files() -> dict[str, tuple[Path, ...]]:
-    """Locate the first complete font family of each category on this machine."""
+    """Tìm họ font đầy đủ đầu tiên của mỗi loại trên máy này."""
     if sys.platform == "win32":
         roots = [Path(r"C:\Windows\Fonts")]
     elif sys.platform == "darwin":
@@ -117,7 +120,7 @@ def _find_font_files() -> dict[str, tuple[Path, ...]]:
 
 
 def _build_font_archive() -> Any:
-    """Create a PyMuPDF `Archive` holding only the font files referenced by `_font_face_css`."""
+    """Tạo `Archive` của PyMuPDF chỉ chứa các file font mà `_font_face_css` dùng."""
     import pymupdf
 
     archive = pymupdf.Archive()
@@ -128,7 +131,7 @@ def _build_font_archive() -> Any:
 
 
 def _font_face_css(target_lang: str, category: str) -> str:
-    """Return `@font-face` rules for Latin-script targets; CJK targets use the built-in CJK font."""
+    """Trả về luật `@font-face` cho ngôn ngữ chữ Latin; ngôn ngữ CJK dùng font có sẵn."""
     paths = _find_font_files().get(category)
     if target_lang not in {"vi", "en"} or not paths:
         return ""
@@ -178,7 +181,7 @@ def _int_color_to_hex(color_int: int) -> str:
 
 
 def _join_lines_smart(line_texts: list[str]) -> str:
-    """Join wrapped PDF lines without inserting spaces inside CJK words."""
+    """Nối các dòng bị ngắt của PDF, không chèn khoảng trắng vào giữa từ CJK."""
     if not line_texts:
         return ""
     out = line_texts[0].strip()
@@ -219,8 +222,8 @@ class PdfPageMeta:
 @dataclass(slots=True)
 class _PdfTextSlot:
     page_index: int
-    redact_rect: Any  # pymupdf.Rect
-    insert_rect: Any  # pymupdf.Rect
+    redact_rect: Any  # kiểu pymupdf.Rect
+    insert_rect: Any  # kiểu pymupdf.Rect
     text: str
     font_size: float
     is_bold: bool
@@ -231,6 +234,12 @@ class _PdfTextSlot:
     bg_fill_rgb: tuple[float, float, float] | None = None
     in_table: bool = False
     math: list[InlineMath] = field(default_factory=list)
+    # `(đầu, cuối)` của các từ đậm trong `text`, khi chỉ một phần của đoạn là đậm
+    bold_ranges: list[tuple[int, int]] = field(default_factory=list)
+
+    @property
+    def tagged_text(self) -> str:
+        return tag_ranges(self.text, self.bold_ranges)
 
 
 def _detect_table_cells(
@@ -238,7 +247,7 @@ def _detect_table_cells(
     h_lines: list[tuple[float, float, float]],
     v_lines: list[tuple[float, float, float]],
 ) -> list[Any]:
-    """Detect table cell rectangles on `page` and refine open/snapped outer edges against drawn rules."""
+    """Tìm các ô bảng trên `page` và chỉnh cạnh ngoài còn hở hoặc bị lệch theo đường kẻ thật."""
     import pymupdf
 
     raw_cells: list[Any] = []
@@ -249,7 +258,7 @@ def _detect_table_cells(
                 if not raw_cell:
                     continue
                 rc = pymupdf.Rect(raw_cell)
-                # Filter out degenerate border-thickness pseudo-cells (<8pt wide or <6pt tall)
+                # Bỏ các ô giả chỉ dày bằng đường viền (rộng <8pt hoặc cao <6pt)
                 if rc.width >= 8.0 and rc.height >= 6.0:
                     raw_cells.append(rc)
     except Exception:
@@ -260,7 +269,7 @@ def _detect_table_cells(
 
     pw = float(page.rect.width)
     ph = float(page.rect.height)
-    # Exclude full-page decorative border frames (>92% width/height)
+    # Bỏ khung trang trí bao cả trang (>92% chiều rộng/chiều cao)
     table_v = [
         (vx, vy0, vy1)
         for vx, vy0, vy1 in v_lines
@@ -278,7 +287,7 @@ def _detect_table_cells(
         ym = (y0 + y1) * 0.5
         xm = (x0 + x1) * 0.5
 
-        # 1. Refine top `y0` & bottom `y1` if find_tables snapped to text height instead of row rule
+        # 1. Chỉnh cạnh trên `y0` và dưới `y1` nếu find_tables bám theo chữ thay vì đường kẻ hàng
         has_top_rule = any(
             abs(hy - y0) <= 3.0 and hx0 <= xm <= hx1 for hy, hx0, hx1 in table_h
         )
@@ -321,7 +330,7 @@ def _detect_table_cells(
 
         ym = (y0 + y1) * 0.5
 
-        # 2. Refine left `x0` if outer left border wasn't snapped by find_tables
+        # 2. Chỉnh cạnh trái `x0` nếu find_tables không bám được viền trái
         has_left_rule = any(
             abs(vx - x0) <= 3.0 and (vy0 - 2.0) <= ym <= (vy1 + 2.0)
             for vx, vy0, vy1 in table_v
@@ -334,7 +343,7 @@ def _detect_table_cells(
             ]
             cand_x0: float | None = max(left_v) if left_v else None
             if cand_x0 is None:
-                # Open-sided table: check bounding horizontal row rules' left endpoint `hx0`
+                # Bảng hở hai bên: xét đầu trái `hx0` của các đường kẻ hàng
                 row_hx0 = [
                     hx0
                     for hy, hx0, hx1 in table_h
@@ -353,7 +362,7 @@ def _detect_table_cells(
             ):
                 x0 = cand_x0
 
-        # 3. Refine right `x1` if outer right border wasn't snapped by find_tables
+        # 3. Chỉnh cạnh phải `x1` nếu find_tables không bám được viền phải
         has_right_rule = any(
             abs(vx - x1) <= 3.0 and (vy0 - 2.0) <= ym <= (vy1 + 2.0)
             for vx, vy0, vy1 in table_v
@@ -386,7 +395,7 @@ def _detect_table_cells(
 
         refined.append(pymupdf.Rect(x0, y0, x1, y1))
 
-    # 4. Coalesce spurious text-induced horizontal splits inside a ruled cell where NO vertical rule exists
+    # 4. Gộp lại các ô bị chữ chia nhầm theo chiều ngang khi KHÔNG có đường kẻ dọc
     refined.sort(key=lambda r: (round(r.y0, 1), round(r.x0, 1)))
     merged_cells: list[Any] = []
     for rc in refined:
@@ -418,7 +427,7 @@ def _detect_table_cells(
 def _extract_ruled_segments(
     page: Any,
 ) -> tuple[list[tuple[float, float, float]], list[tuple[float, float, float]]]:
-    """Extract horizontal `(y, x0, x1)` and vertical `(x, y0, y1)` vector rules on `page`."""
+    """Lấy các đường kẻ ngang `(y, x0, x1)` và dọc `(x, y0, y1)` trên `page`."""
     h_lines: list[tuple[float, float, float]] = []
     v_lines: list[tuple[float, float, float]] = []
     try:
@@ -448,7 +457,7 @@ def _extract_ruled_segments(
 def _find_containing_layout_region(
     rect: Any, regions: list[PaddleLayoutRegion]
 ) -> PaddleLayoutRegion | None:
-    """Return the narrowest non-table Paddle layout region containing `rect`'s center point."""
+    """Trả về vùng bố cục nhỏ nhất (không phải bảng) chứa tâm của `rect`."""
     if not regions:
         return None
     cx = (rect.x0 + rect.x1) * 0.5
@@ -470,16 +479,15 @@ def _find_containing_layout_region(
                 if area < best_text_area:
                     best_text_area = area
                     best_text_reg = reg
-            elif reg.kind == "protected":
-                if area < best_prot_area:
-                    best_prot_area = area
-                    best_prot_reg = reg
+            elif reg.kind == "protected" and area < best_prot_area:
+                best_prot_area = area
+                best_prot_reg = reg
 
     return best_text_reg if best_text_reg is not None else best_prot_reg
 
 
 def _find_containing_cell(rect: Any, cells: list[Any]) -> int | None:
-    """Return index of the narrowest table cell containing `rect`'s center point."""
+    """Trả về số thứ tự của ô bảng nhỏ nhất chứa tâm của `rect`."""
     cx = (rect.x0 + rect.x1) * 0.5
     cy = (rect.y0 + rect.y1) * 0.5
     best_idx: int | None = None
@@ -546,7 +554,7 @@ def _split_line_into_column_fragments(
     v_lines: list[tuple[float, float, float]],
     math_store: list[InlineMath],
 ) -> list[dict[str, Any]]:
-    """Split a PDF line into independent column/cell fragments so table columns never merge."""
+    """Tách một dòng PDF thành các mảnh theo cột/ô để các cột của bảng không dính nhau."""
     import pymupdf
 
     raw_spans = [
@@ -555,7 +563,7 @@ def _split_line_into_column_fragments(
     if not raw_spans:
         return []
 
-    # Sort left-to-right by x0
+    # Xếp từ trái sang phải theo x0
     raw_spans.sort(key=lambda s: float(s["bbox"][0]))
 
     clusters: list[list[dict[str, Any]]] = []
@@ -568,30 +576,27 @@ def _split_line_into_column_fragments(
         sp_cell = _find_containing_cell(sp_rect, table_cells)
         sp_size = float(sp.get("size") or 11.0)
 
-        split_here = False
         if clusters and prev_rect is not None:
             h_gap = sp_rect.x0 - prev_rect.x1
-            # A normal space between words is ~0.25-0.35 * font_size (~3-4pt).
-            # Gaps >= max(0.85 * size, 8pt) indicate separate table columns or tab stops!
+            # Khoảng cách bình thường giữa hai từ là ~0,25-0,35 * cỡ chữ (~3-4pt).
+            # Khoảng trống >= max(0,85 * cỡ chữ, 8pt) nghĩa là sang cột khác hoặc có tab!
             gap_threshold = max(min(prev_size, sp_size) * 0.85, 8.0)
-            if sp_cell != prev_cell and (sp_cell is not None or prev_cell is not None):
-                split_here = True
-            elif h_gap > gap_threshold:
-                split_here = True
-            elif _has_vertical_rule_between(
-                prev_rect.x1, sp_rect.x0, sp_rect.y0, sp_rect.y1, v_lines
-            ):
-                split_here = True
+            split_here = (
+                sp_cell != prev_cell
+                or h_gap > gap_threshold
+                or _has_vertical_rule_between(
+                    prev_rect.x1, sp_rect.x0, sp_rect.y0, sp_rect.y1, v_lines
+                )
+            )
+        else:
+            split_here = True
 
         if split_here:
             clusters.append([sp])
         else:
-            if not clusters:
-                clusters.append([sp])
-            else:
-                clusters[-1].append(sp)
+            clusters[-1].append(sp)
 
-        prev_rect = sp_rect if not clusters or len(clusters[-1]) == 1 else (prev_rect | sp_rect)
+        prev_rect = sp_rect if len(clusters[-1]) == 1 else (prev_rect | sp_rect)
         prev_cell = sp_cell
         prev_size = sp_size
 
@@ -608,7 +613,7 @@ def _split_line_into_column_fragments(
             sr = pymupdf.Rect(sp["bbox"])
             if idx > 0:
                 prev_sr = pymupdf.Rect(cl[idx - 1]["bbox"])
-                # Preserve space if consecutive spans had a small word gap but neither had space char
+                # Thêm khoảng trắng nếu hai span cách nhau một chút mà cả hai đều không có dấu cách
                 if (
                     (sr.x0 - prev_sr.x1) > float(sp.get("size") or 11.0) * 0.16
                     and pieces
@@ -624,7 +629,7 @@ def _split_line_into_column_fragments(
             txt = sp.get("text") or ""
             pieces.append(txt)
             math_pieces.append((txt, sp))
-            # A long subscript must not set the style of its line
+            # Chỉ số dưới dài không được quyết định kiểu chữ của cả dòng
             w = len(txt.strip()) if float(sp.get("size") or 11.0) >= full_size else 0
             if w > best_w:
                 best_w = w
@@ -635,7 +640,7 @@ def _split_line_into_column_fragments(
             continue
 
         cell_idx = _find_containing_cell(f_rect, table_cells)
-        # Roots and sums are taller than the line: only its words tell where the line sits
+        # Dấu căn và dấu tổng cao hơn dòng: chỉ các từ mới cho biết dòng nằm ở đâu
         words = [
             sp for sp in cl
             if float(sp.get("size") or 11.0) >= full_size and not is_math_span(sp)
@@ -654,22 +659,26 @@ def _split_line_into_column_fragments(
                 "cat": dom_style[3],
                 "color": dom_style[4],
                 "cell_idx": cell_idx,
+                "weights": [
+                    (txt, not is_math_span(sp) and _span_style(sp)[1]) for txt, sp in math_pieces
+                ],
             }
         )
 
     return fragments
 
 
+_NUMBERED_HEADING_RE = re.compile(r"^\s*\d+(?:\.\d+)+\s*[^\W\d_]{2}")
 _CAPTION_LABEL_RE = re.compile(
     r"^(?:表|図|图|圖|표|그림|Table|Figure|Fig\.?)\s*(?:\d+|[A-Z])\s*[.:．：]?$", re.IGNORECASE
 )
 
 
 def _short_rules(page: Any) -> list[Any]:
-    """Thin horizontal strokes short enough to be a fraction bar or the top of a root sign."""
+    """Các nét ngang mảnh, đủ ngắn để là gạch phân số hoặc nét trên của dấu căn."""
     try:
         drawings = page.get_drawings() or []
-    except Exception:  # noqa: BLE001 - damaged vector art must not stop the translation
+    except Exception:  # noqa: BLE001 - hình vector bị hỏng không được làm dừng việc dịch
         return []
     return [d["rect"] for d in drawings if d["rect"].height <= 1.5 and 2.0 <= d["rect"].width <= 80.0]
 
@@ -677,7 +686,7 @@ def _short_rules(page: Any) -> list[Any]:
 def _join_fractions(
     fragments: list[dict[str, Any]], rules: list[Any], math_store: list[InlineMath]
 ) -> list[dict[str, Any]]:
-    """Turn the numerator and denominator around a short fraction bar into one `a/b` formula."""
+    """Gộp tử số và mẫu số quanh gạch phân số ngắn thành một công thức `a/b`."""
     result = list(fragments)
     for bar in rules:
         inside = [
@@ -698,15 +707,16 @@ def _join_fractions(
             "text": fraction(top["text"], bottom["text"], math_store),
             "rect": top["rect"] | bottom["rect"] | bar,
             "math_only": True,
+            "weights": [],
         }
         result = [merged if f is bottom else f for f in result if f is not top]
     return result
 
 
 def _join_inline_fragments(fragments: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Rejoin pieces of one text line that wide spacing (justified words, inline code) split apart.
+    """Nối lại các mảnh của cùng một dòng bị khoảng trắng rộng tách ra (căn đều, mã trong câu).
 
-    Only applies inside running text: a layout region holding at least three lines.
+    Chỉ áp dụng trong đoạn văn: vùng bố cục có ít nhất ba dòng.
     """
     rows_by_region: dict[int, set[int]] = {}
     for frag in fragments:
@@ -719,11 +729,12 @@ def _join_inline_fragments(fragments: list[dict[str, Any]]) -> list[dict[str, An
         target = None
         if frag["cell_idx"] is None:
             in_text = len(rows_by_region.get(region, ())) >= 3
+            letter = len(frag["text"].strip()) == 1 and _CJK_CHAR_RE.match(frag["text"].strip())
             for prev in result:
                 a, b = prev["rect"], frag["rect"]
                 size = max(prev["size"], frag["size"])
-                # A subscript under a superscript makes the rest of the line overlap its start
-                # A run-in heading: the next line starts under it and passes below this piece
+                # Chỉ số dưới nằm dưới chỉ số trên làm phần sau của dòng chồng lên phần đầu
+                # Tiêu đề liền dòng: dòng tiếp theo bắt đầu ngay dưới tiêu đề và chạy qua bên dưới mảnh này
                 run_in = b.width >= size * 12 and any(
                     f["cell_idx"] is None
                     and f.get("region_id") == region
@@ -732,12 +743,15 @@ def _join_inline_fragments(fragments: list[dict[str, Any]]) -> list[dict[str, An
                     and size * 0.5 < f["rect"].y0 - a.y0 < size * 1.6
                     for f in fragments
                 )
-                stacked = -size * 1.2 <= b.x0 - a.x1 < -1.0 and b.x1 > a.x1 and a.x0 < b.x0
+                # Tiêu đề viết giãn từng chữ: `结    论`
+                spread = letter and region is not None and _CJK_CHAR_RE.fullmatch(prev["text"][-1:])
+                spread = spread and len(prev["text"]) <= 4
+                stacked = -size * 1.6 <= b.x0 - a.x1 < -1.0 and b.x1 > a.x1 and a.x0 < b.x0
                 if (
                     prev["cell_idx"] is None
                     and prev.get("region_id") == region
                     and min(a.y1, b.y1) - max(a.y0, b.y0) >= min(a.height, b.height) * 0.6
-                    and (stacked or ((in_text or run_in) and -2.0 <= b.x0 - a.x1 <= size * 3))
+                    and (stacked or ((in_text or run_in or spread) and -2.0 <= b.x0 - a.x1 <= size * 3))
                 ):
                     target = prev
                     break
@@ -752,6 +766,7 @@ def _join_inline_fragments(fragments: list[dict[str, Any]]) -> list[dict[str, An
             if frag["rect"].x0 < target["rect"].x1 - 1.0
             else _join_lines_smart([target["text"], frag["text"]])
         )
+        target["weights"] = [*target.get("weights", []), *frag.get("weights", [])]
         rect = target["rect"] | frag["rect"]
         if target.get("math_only") != frag.get("math_only"):
             line = frag["rect"] if target.get("math_only") else target["rect"]
@@ -763,7 +778,7 @@ def _join_inline_fragments(fragments: list[dict[str, Any]]) -> list[dict[str, An
 
 
 def _attach_caption_labels(fragments: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Join a separate `表 2` label with the caption text beside it, so they never overlap."""
+    """Nối nhãn `表 2` đứng riêng với chú thích bên cạnh, để hai phần không đè nhau."""
     result = list(fragments)
     for label in fragments:
         if label["cell_idx"] is not None or not _CAPTION_LABEL_RE.match(label["text"].strip()):
@@ -779,6 +794,7 @@ def _attach_caption_labels(fragments: list[dict[str, Any]]) -> list[dict[str, An
             ):
                 other["text"] = f"{label['text'].strip()} {other['text'].lstrip()}"
                 other["rect"] = rect | box
+                other["weights"] = [*label.get("weights", []), *other.get("weights", [])]
                 result = [f for f in result if f is not label]
                 break
     return result
@@ -789,23 +805,23 @@ def _can_merge_vertical_fragments(
     nxt: dict[str, Any],
     h_lines: list[tuple[float, float, float]],
 ) -> bool:
-    """Return True only when `nxt` is a wrapped continuation line of the same paragraph/cell."""
+    """Chỉ trả về True khi `nxt` là dòng tiếp theo của cùng đoạn văn hoặc cùng ô."""
     prev = group_lines[-1]
     r_prev = prev["rect"]
     r_nxt = nxt["rect"]
 
-    # 1. Must belong to the exact same table cell (or both outside any table cell)
+    # 1. Phải cùng một ô bảng (hoặc cùng nằm ngoài bảng)
     if prev["cell_idx"] != nxt["cell_idx"]:
         return False
 
-    # 1b. When Paddle `PP-DocLayout` regions exist, NEVER merge across distinct visual blocks!
+    # 1b. Khi có vùng của `PP-DocLayout`, KHÔNG BAO GIỜ gộp qua hai khối khác nhau!
     prev_reg = prev.get("region_id")
     nxt_reg = nxt.get("region_id")
     if prev_reg != nxt_reg and (prev_reg is not None or nxt_reg is not None):
         return False
     same_paddle_region = prev_reg is not None and prev_reg == nxt_reg
 
-    # 2. Must be strictly below previous line (NEVER merge side-by-side columns on the same row!)
+    # 2. Phải nằm hẳn dưới dòng trước (KHÔNG gộp hai cột cạnh nhau trên cùng hàng!)
     if r_nxt.y0 < r_prev.y0 + r_prev.height * 0.5:
         return False
 
@@ -820,7 +836,7 @@ def _can_merge_vertical_fragments(
     if v_gap > max_v_gap or v_gap < -line_h * 0.35:
         return False
 
-    # 3. Never merge across a drawn horizontal border/rule
+    # 3. Không gộp qua đường kẻ ngang
     if _has_horizontal_rule_between(
         r_prev.y1,
         r_nxt.y0,
@@ -830,13 +846,13 @@ def _can_merge_vertical_fragments(
     ):
         return False
 
-    # 4. Typography & bullet checks
+    # 4. Kiểm tra cỡ chữ và dấu đầu dòng
     if abs(nxt["size"] - prev["size"]) > 1.4:
         return False
     if _BULLET_START_RE.match(nxt["text"]):
         return False
 
-    # 5. Column X-alignment check: must share left edge (allowing first-line indent in same Paddle box) OR center axis
+    # 5. Kiểm tra căn cột: phải cùng cạnh trái (cho phép thụt đầu dòng trong cùng khung Paddle) HOẶC cùng trục giữa
     first_rect = group_lines[0]["rect"]
     left_tol = 28.0 if same_paddle_region else 14.0
     same_left = (
@@ -846,7 +862,7 @@ def _can_merge_vertical_fragments(
     nxt_cx = (r_nxt.x0 + r_nxt.x1) * 0.5
     same_center = abs(nxt_cx - prev_cx) <= 10.0
 
-    # Horizontal overlap required so neighboring columns never accidentally link diagonally
+    # Phải chồng nhau theo chiều ngang để các cột cạnh nhau không bị nối chéo
     h_overlap = min(r_prev.x1, r_nxt.x1) - max(r_prev.x0, r_nxt.x0)
     if h_overlap <= 2.0 and prev["cell_idx"] is None:
         return False
@@ -854,18 +870,112 @@ def _can_merge_vertical_fragments(
     if not (same_left or same_center):
         return False
 
-    if (
-        not same_paddle_region
-        and abs(r_nxt.x0 - r_prev.x0) > 16.0
-        and prev["text"].rstrip().endswith((".", "!", "?", ":", "。", "！", "？"))
-    ):
-        return False
+    ends_sentence = prev["text"].rstrip().endswith((".", "!", "?", ":", "。", "！", "？"))
+    return same_paddle_region or abs(r_nxt.x0 - r_prev.x0) <= 16.0 or not ends_sentence
 
-    return True
+
+def _split_around_neighbours(raw_groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Cho dòng một nhóm riêng khi có chữ khác nằm cạnh nó bên trong khung của nhóm.
+
+    `收稿日期:   修回日期:` nằm trên một dòng rộng: nếu chung một khung thì sẽ che mất ngày thứ hai.
+    """
+    result: list[dict[str, Any]] = []
+    for group in raw_groups:
+        lines = group["lines"]
+        if len(lines) < 2:
+            result.append(group)
+            continue
+        box = lines[0]["rect"] | lines[0]["rect"]
+        for line in lines[1:]:
+            box |= line["rect"]
+        beside = [
+            other["rect"]
+            for other_group in raw_groups
+            if other_group is not group
+            for other in other_group["lines"]
+            if min(box.x1, other["rect"].x1) - max(box.x0, other["rect"].x0) > 2.0
+        ]
+        part: list[dict[str, Any]] = []
+        for line in lines:
+            rect = line["rect"]
+            shared = any(
+                min(rect.y1, o.y1) - max(rect.y0, o.y0) > min(rect.height, o.height) * 0.4
+                for o in beside
+            )
+            if shared:
+                if part:
+                    result.append({**group, "lines": part})
+                result.append({**group, "lines": [line]})
+                part = []
+            else:
+                part.append(line)
+        if part:
+            result.append({**group, "lines": part})
+    return result
+
+
+def _find_bold_ranges(text: str, weights: list[tuple[str, bool]]) -> list[tuple[int, int]]:
+    """Tìm vị trí các phần in đậm của các dòng đã nối trong `text`, theo thứ tự đọc."""
+    ranges: list[tuple[int, int]] = []
+    cursor = 0
+    for piece, bold in weights:
+        words = piece.strip().rstrip("-")
+        start = text.find(words, cursor) if words else -1
+        # Ở quá xa nghĩa là phần này đã vào công thức và vừa tìm thấy một chỗ khác
+        if start < 0 or start - cursor > 40:
+            continue
+        cursor = start + len(words)
+        if not bold:
+            continue
+        if ranges and re.fullmatch(r"[\s-]*", text[ranges[-1][1] : start]):
+            ranges[-1] = (ranges[-1][0], cursor)
+        else:
+            ranges.append((start, cursor))
+    # Chữ cái đơn lẻ là ký hiệu công thức, không phải từ được nhấn mạnh
+    return [
+        (a, b) for a, b in ranges
+        if re.search(r"\d|\w{2}", text[a:b]) and not MATH_TOKEN_RE.search(text[a:b])
+    ]
+
+
+def _separate_boxes(slots: list[_PdfTextSlot]) -> None:
+    """Thu các khung đã nở lấn vào nhau, nhưng không nhỏ hơn chữ gốc."""
+    for i, first in enumerate(slots):
+        for second in slots[i + 1 :]:
+            shared = first.insert_rect & second.insert_rect
+            if shared.is_empty or shared.width <= 0.5 or shared.height <= 1.0:
+                continue
+            a, b = first.redact_rect, second.redact_rect
+            gap_x = max(a.x0, b.x0) - min(a.x1, b.x1)
+            gap_y = max(a.y0, b.y0) - min(a.y1, b.y1)
+            if max(gap_x, gap_y) < -6.0:
+                continue
+            if gap_x >= gap_y:
+                left, right = (first, second) if a.x0 <= b.x0 else (second, first)
+                end, start = left.redact_rect.x1, right.redact_rect.x0
+                if right.insert_rect.x0 >= start - 1.0:
+                    cut = start - 1.5
+                elif left.insert_rect.x1 <= end + 1.0:
+                    cut = end + 1.5
+                else:
+                    cut = (start + end) / 2
+                left.insert_rect.x1 = min(left.insert_rect.x1, max(end, cut - 0.5))
+                right.insert_rect.x0 = max(right.insert_rect.x0, min(start, cut + 0.5))
+                for slot in (left, right):
+                    if slot.align == "center":  # Giữ chữ ở đúng tâm cũ
+                        box, old = slot.insert_rect, slot.redact_rect
+                        middle = (old.x0 + old.x1) / 2
+                        half = max(old.width / 2, min(middle - box.x0, box.x1 - middle))
+                        box.x0, box.x1 = middle - half, middle + half
+            else:
+                upper, lower = (first, second) if a.y0 <= b.y0 else (second, first)
+                end, start = upper.redact_rect.y1, lower.redact_rect.y0
+                upper.insert_rect.y1 = min(upper.insert_rect.y1, max(end, start))
+                lower.insert_rect.y0 = max(lower.insert_rect.y0, min(start, end))
 
 
 def _is_figure_cell(text: str) -> bool:
-    """True for a table value such as `28.4`, `2.3 · 10^19` or `—`, not for words."""
+    """True với giá trị trong bảng như `28.4`, `2.3 · 10^19` hoặc `—`, không phải từ ngữ."""
     bare = MATH_TOKEN_RE.sub("0", text).strip()
     return bool(re.search(r"\d", bare)) and len(bare) <= 24 and not re.search(r"[^\W\d_]{2}", bare)
 
@@ -875,7 +985,7 @@ def _slots_from_scanned_ocr_blocks(
     page_index: int,
     ocr_blocks: list[ScannedOcrBlock],
 ) -> list[_PdfTextSlot]:
-    """Convert `PaddleOCR` recognized blocks on a scanned page into in-place `_PdfTextSlot` items."""
+    """Đổi các khối `PaddleOCR` đọc được trên trang scan thành `_PdfTextSlot` tại chỗ."""
     import pymupdf
 
     slots: list[_PdfTextSlot] = []
@@ -928,17 +1038,19 @@ def _extract_page_slots(
     layout_regions: list[PaddleLayoutRegion] | None = None,
     scanned_ocr_blocks: list[ScannedOcrBlock] | None = None,
 ) -> list[_PdfTextSlot]:
-    """Extract logical paragraph/heading/cell text slots fusing Paddle `PP-DocLayout` + `PyMuPDF`."""
+    """Lấy các khung chữ (đoạn văn, tiêu đề, ô) bằng cách kết hợp `PP-DocLayout` và `PyMuPDF`."""
     import pymupdf
 
     page_rect = page.rect
     h_lines, v_lines = _extract_ruled_segments(page)
     table_cells = _detect_table_cells(page, h_lines, v_lines)
-    text_dict = page.get_text("dict")
+    text_dict = read_page_text(page)
     regions = layout_regions or []
 
     math_store: list[InlineMath] = []
     all_fragments: list[dict[str, Any]] = []
+    # Chữ được giữ nguyên: bản dịch không được lấn lên
+    kept_rects: list[Any] = []
     has_any_digital_span = False
     for b_idx, block in enumerate(text_dict.get("blocks") or []):
         if block.get("type") != 0:
@@ -958,7 +1070,8 @@ def _extract_page_slots(
                     matched_reg = _find_containing_layout_region(frag["rect"], regions)
                     if matched_reg is not None:
                         if matched_reg.kind == "protected":
-                            # Shield math formulas, chart axes, seals & page numbers from redaction!
+                            # Không xóa công thức, trục biểu đồ, con dấu và số trang!
+                            kept_rects.append(frag["rect"])
                             continue
                         frag["region_id"] = matched_reg.region_id
                         frag["region_rect"] = matched_reg.rect
@@ -972,11 +1085,11 @@ def _extract_page_slots(
             return _slots_from_scanned_ocr_blocks(page_rect, page_index, scanned_ocr_blocks)
         return []
 
-    # Group fragments: inside a detected table cell, sort by y0 within that cell;
-    # outside table cells, group by Paddle `region_id` (when detected) or `(block_idx, x-column)`.
+    # Gom các mảnh: trong ô bảng thì xếp theo y0 của ô đó;
+    # ngoài bảng thì gom theo `region_id` của Paddle (nếu có) hoặc `(block_idx, cột x)`.
     raw_groups: list[dict[str, Any]] = []
 
-    # A. Table-cell fragments: strictly isolated per `cell_idx`!
+    # A. Mảnh trong bảng: tách riêng hẳn theo `cell_idx`!
     by_cell: dict[int, list[dict[str, Any]]] = {}
     free_frags: list[dict[str, Any]] = []
     for frag in all_fragments:
@@ -997,7 +1110,7 @@ def _extract_page_slots(
         if cur:
             raw_groups.append({"lines": cur, "cell_idx": c_idx, "region_rect": None})
 
-    # B. Non-table fragments: group per Paddle layout region (if matched) else per PDF block
+    # B. Mảnh ngoài bảng: gom theo vùng Paddle (nếu khớp), không thì theo khối của PDF
     by_bucket: dict[tuple[str, int], list[dict[str, Any]]] = {}
     for frag in free_frags:
         rid = frag.get("region_id")
@@ -1007,7 +1120,7 @@ def _extract_page_slots(
     for _b_key, b_frags in by_bucket.items():
         b_frags.sort(key=lambda f: (round(f["rect"].y0, 1), round(f["rect"].x0, 1)))
         open_groups: list[list[dict[str, Any]]] = []
-        # In a table without borders, a line with figures beside it is a row of its own
+        # Trong bảng không viền, dòng có số liệu bên cạnh là một hàng riêng
         figures = [f for f in b_frags if _is_figure_cell(f["text"])]
         row_labels = {
             id(f) for f in b_frags
@@ -1038,7 +1151,9 @@ def _extract_page_slots(
                 }
             )
 
-    # Sort all groups into natural reading order (top-to-bottom, left-to-right)
+    raw_groups = _split_around_neighbours(raw_groups)
+
+    # Xếp các nhóm theo thứ tự đọc (trên xuống dưới, trái sang phải)
     raw_groups.sort(
         key=lambda g: (round(g["lines"][0]["rect"].y0, 1), round(g["lines"][0]["rect"].x0, 1))
     )
@@ -1050,6 +1165,7 @@ def _extract_page_slots(
             _join_lines_smart([item["text"] for item in g_lines]), math_store
         )
         if not is_translatable_segment(joined_text):
+            kept_rects.extend(item["rect"] for item in g_lines)
             continue
 
         union_rect = pymupdf.Rect(g_lines[0]["rect"])
@@ -1057,6 +1173,15 @@ def _extract_page_slots(
             union_rect |= item["rect"]
 
         best_item = max(g_lines, key=lambda it: len(it["text"].strip()))
+        is_bold = bool(best_item["bold"])
+        weights = [weight for item in g_lines for weight in item.get("weights", [])]
+        bold_ranges = _find_bold_ranges(joined_text, weights)
+        if bold_ranges:
+            letters = len(re.sub(r"\W", "", MATH_TOKEN_RE.sub("", joined_text)))
+            bold_letters = sum(len(re.sub(r"\W", "", joined_text[a:b])) for a, b in bold_ranges)
+            is_bold = bold_letters >= letters * 0.9
+            if is_bold or len(bold_ranges) > 8:
+                bold_ranges = []
         preliminary.append(
             {
                 "rect": union_rect,
@@ -1066,7 +1191,8 @@ def _extract_page_slots(
                 "text": joined_text,
                 "math": slot_math,
                 "size": float(best_item["size"]),
-                "bold": bool(best_item["bold"]),
+                "bold": is_bold,
+                "bold_ranges": bold_ranges,
                 "italic": bool(best_item["italic"]),
                 "cat": str(best_item["cat"]),
                 "color": _int_color_to_hex(int(best_item["color"])),
@@ -1076,7 +1202,7 @@ def _extract_page_slots(
     slots: list[_PdfTextSlot] = []
     all_rects = [p["rect"] for p in preliminary]
     text_right = max((rect.x1 for rect in all_rects), default=page_rect.x1) + 4.0
-    # Left edges of running-text blocks: translated text must not grow into the next column
+    # Cạnh trái của các đoạn văn: bản dịch không được lấn sang cột kế bên
     column_edges = [
         p["rect"].x0 for p in preliminary if p["cell_idx"] is None and len(p["lines"]) >= 3
     ]
@@ -1087,7 +1213,7 @@ def _extract_page_slots(
         c_idx = item["cell_idx"]
         cell_rect = table_cells[c_idx] if c_idx is not None else None
 
-        # Pass 1: Detect horizontal neighbors & vertical rule boundaries on the same band
+        # Lượt 1: tìm chữ bên cạnh và đường kẻ dọc trên cùng dải ngang
         has_band_neighbor = False
         has_right_band_neighbor = False
         right_limit = min(page_rect.x1 - 8.0, text_right)
@@ -1110,6 +1236,13 @@ def _extract_page_slots(
                 if other.x1 <= r.x0 + 1.0:
                     left_limit = max(left_limit, other.x1 + 2.5)
 
+        for kept in kept_rects:
+            if kept.y1 > r.y0 + 1.0 and kept.y0 < r.y1 - 1.0:
+                if kept.x0 >= r.x1 - 1.0:
+                    right_limit = min(right_limit, kept.x0 - 2.5)
+                if kept.x1 <= r.x0 + 1.0:
+                    left_limit = max(left_limit, kept.x1 + 2.5)
+
         is_paragraph = cell_rect is None and (
             len(g_lines) >= 3 or (len(g_lines) == 2 and r.width >= page_rect.width * 0.3)
         )
@@ -1117,7 +1250,7 @@ def _extract_page_slots(
             if edge >= r.x1 - 1.0:
                 right_limit = min(right_limit, max(r.x1, edge - 6.0))
 
-        # Pass 2: Compute horizontal box `[insert_x0, insert_x1]` and column alignment
+        # Lượt 2: tính khung ngang `[insert_x0, insert_x1]` và căn lề của cột
         align = "left"
         insert_x0 = r.x0
         reg_rect = item.get("region_rect")
@@ -1131,12 +1264,12 @@ def _extract_page_slots(
         else:
             insert_x1 = min(right_limit, max(r.x1 + 36.0, r.x0 + r.width * 1.75))
         if is_paragraph:
-            # Wrapped text already shows its column width
+            # Chữ đã xuống dòng thì cho biết sẵn độ rộng cột
             insert_x1 = min(max(r.x1, right_limit), r.x1 + 2.0)
 
         if cell_rect is not None:
-            # Clamp strictly within detected table cell boundaries!
-            c_x0 = max(page_rect.x0 + 2.0, cell_rect.x0 + 1.5)
+            # Giữ chặt trong ranh giới của ô bảng!
+            c_x0 = max(page_rect.x0 + 2.0, cell_rect.x0 + 1.5, left_limit)
             c_x1 = min(page_rect.x1 - 2.0, cell_rect.x1 - 1.5, right_limit + 1.5)
 
             left_pad = max(0.0, r.x0 - cell_rect.x0)
@@ -1158,7 +1291,7 @@ def _extract_page_slots(
                 insert_x0 = r.x0
                 insert_x1 = max(r.x1, c_x1)
         else:
-            # Multi-line centered block check
+            # Kiểm tra khối nhiều dòng căn giữa
             if len(g_lines) >= 2:
                 centered_votes = 0
                 for gl in g_lines:
@@ -1170,8 +1303,14 @@ def _extract_page_slots(
                 if centered_votes >= len(g_lines) - 1:
                     align = "center"
 
-            # Borderless table column alignment detection using vertically aligned column peers
-            if align == "left" and not is_paragraph and has_band_neighbor and r.width < page_rect.width * 0.3:
+            # Tìm căn lề cột của bảng không viền dựa vào các ô thẳng hàng dọc
+            if (
+                align == "left"
+                and not is_paragraph
+                and has_band_neighbor
+                and r.width < page_rect.width * 0.3
+                and not _NUMBERED_HEADING_RE.match(item["text"])
+            ):
                 left_peers = 0
                 right_peers = 0
                 center_peers = 0
@@ -1179,7 +1318,7 @@ def _extract_page_slots(
                 for j, other in enumerate(all_rects):
                     if j == idx or other.width >= page_rect.width * 0.55:
                         continue
-                    # Different row, overlapping horizontal column band
+                    # Khác hàng nhưng cùng dải cột
                     if other.y1 <= r.y0 + 1.0 or other.y0 >= r.y1 - 1.0:
                         if min(r.x1, other.x1) - max(r.x0, other.x0) >= -8.0:
                             if abs(other.x0 - r.x0) <= 3.0:
@@ -1213,7 +1352,7 @@ def _extract_page_slots(
                     else:
                         insert_x1 = min(right_limit, max(r.x1 + 44.0, r.x0 + r.width * 1.8))
 
-            # Single-line / standalone centered page title or heading check
+            # Kiểm tra tiêu đề một dòng căn giữa trang
             if (
                 align == "left"
                 and not is_paragraph
@@ -1231,14 +1370,14 @@ def _extract_page_slots(
         final_x0 = min(r.x0, insert_x0) if align != "left" else insert_x0
         final_x1 = max(r.x1, insert_x1)
 
-        # Pass 3: Clamp `bottom_limit` strictly against rules/blocks below `[final_x0, final_x1]`
+        # Lượt 3: chặn `bottom_limit` theo đường kẻ/khối bên dưới `[final_x0, final_x1]`
         bottom_limit = min(page_rect.y1 - 6.0, r.y1 + max(4.0, item["size"] * 0.45))
         if cell_rect is not None:
             bottom_limit = min(bottom_limit, cell_rect.y1 - 1.0)
         for hy, hx0, hx1 in h_lines:
             if hy >= r.y1 - 1.0 and min(final_x1, hx1) - max(final_x0, hx0) >= 6.0:
                 bottom_limit = min(bottom_limit, hy - 1.0)
-        for j, other in enumerate(all_rects):
+        for j, other in enumerate([*all_rects, *kept_rects]):
             if j == idx:
                 continue
             if (
@@ -1270,9 +1409,11 @@ def _extract_page_slots(
                 align=align,
                 in_table=c_idx is not None,
                 math=item["math"],
+                bold_ranges=item["bold_ranges"],
             )
         )
 
+    _separate_boxes(slots)
     return slots
 
 
@@ -1285,7 +1426,10 @@ def _render_slot_onto_page(
     archive: Any,
     math: list[InlineMath] | None = None,
 ) -> None:
-    escaped = html.escape(translated_text.strip()).replace("\n", "<br/>")
+    escaped = "".join(
+        f"<b>{html.escape(piece)}</b>" if bold else html.escape(piece)
+        for piece, bold in bold_pieces(translated_text.strip())
+    ).replace("\n", "<br/>")
     if not escaped:
         return
     escaped = restore(escaped, math or [], markup=True)
@@ -1297,34 +1441,29 @@ def _render_slot_onto_page(
     font_family = _css_font_family(target_lang, slot.font_category)
     font_faces = _font_face_css(target_lang, slot.font_category)
     font_faces += "sub, sup { font-size: 0.68em; } "
-    css = font_faces + (
-        f"body {{ font-family: {font_family}; "
-        f"font-size: {slot.font_size:.1f}pt; "
-        f"color: {slot.color_hex}; "
-        f"line-height: 1.16; "
-        f"text-align: {slot.align}; "
-        f"margin: 0; padding: 0; }}"
-    )
+
+    def _css(font_size: float, line_height: float) -> str:
+        return font_faces + (
+            f"body {{ font-family: {font_family}; "
+            f"font-size: {font_size:.1f}pt; "
+            f"color: {slot.color_hex}; "
+            f"line-height: {line_height}; "
+            f"text-align: {slot.align}; "
+            f"margin: 0; padding: 0; }}"
+        )
+
     spare_h, _scale = page.insert_htmlbox(
         slot.insert_rect,
         escaped,
-        css=css,
+        css=_css(slot.font_size, 1.16),
         archive=archive,
         scale_low=0.35,
     )
     if spare_h < 0:
-        tight_css = font_faces + (
-            f"body {{ font-family: {font_family}; "
-            f"font-size: {max(5.5, slot.font_size * 0.85):.1f}pt; "
-            f"color: {slot.color_hex}; "
-            f"line-height: 1.05; "
-            f"text-align: {slot.align}; "
-            f"margin: 0; padding: 0; }}"
-        )
         page.insert_htmlbox(
             slot.insert_rect,
             escaped,
-            css=tight_css,
+            css=_css(max(5.5, slot.font_size * 0.85), 1.05),
             archive=archive,
             scale_low=0.18,
         )
@@ -1338,9 +1477,9 @@ _HEADING_RE = re.compile(r"^\s*(?:\d+(?:\.\d+)*[.\s\u3000]|[A-Z][.\s\u3000])\s*\
 def _plan_reading_order(
     slots: list[_PdfTextSlot], page_widths: list[float], body_size: float | None = None
 ) -> list[list[int]]:
-    """Order slots column by column and join sentences broken by a column or page change.
+    """Xếp các khung theo từng cột và nối câu bị ngắt do sang cột hoặc sang trang.
 
-    Each returned group lists the slots translated together as one piece of text.
+    Mỗi nhóm trả về gồm các khung được dịch chung thành một đoạn.
     """
 
     def _column(i: int) -> int:
@@ -1351,7 +1490,7 @@ def _plan_reading_order(
         range(len(slots)),
         key=lambda i: (slots[i].page_index, _column(i), slots[i].redact_rect.y0),
     )
-    # Titles and author lines spanning both columns come before the columns under them
+    # Tên bài và dòng tác giả trải qua hai cột thì đứng trước hai cột bên dưới
     for page in {s.page_index for s in slots}:
         ids = [i for i in order if slots[i].page_index == page]
         spanning = [
@@ -1391,7 +1530,7 @@ def _plan_reading_order(
     def _is_wide(i: int) -> bool:
         return slots[i].redact_rect.width >= page_widths[slots[i].page_index] * 0.28
 
-    # Last body paragraph and first body paragraph of every column, in reading order
+    # Đoạn văn cuối và đoạn văn đầu của mỗi cột, theo thứ tự đọc
     columns: list[list[int]] = []
     previous_key: tuple[int, int] | None = None
     for i in order:
@@ -1405,7 +1544,7 @@ def _plan_reading_order(
     filled = [c for c in columns if c]
     for current, following in zip(filled, filled[1:]):
         tail = next((i for i in reversed(current) if _is_wide(i)), None)
-        # A short piece may be the end of the sentence; otherwise it is a label beside the text
+        # Phần ngắn có thể là cuối câu; nếu không thì đó là nhãn nằm cạnh đoạn văn
         head = next(
             (i for i in following if _is_wide(i) or _SENTENCE_END_RE.search(slots[i].text)),
             following[0],
@@ -1435,7 +1574,7 @@ def _plan_reading_order(
 
 
 def _split_by_lengths(text: str, lengths: list[int]) -> list[str]:
-    """Share one translated text between its boxes in proportion to the source lengths."""
+    """Chia một bản dịch vào các khung theo tỉ lệ độ dài của chữ gốc."""
     parts: list[str] = []
     rest = text.strip()
     for k in range(len(lengths) - 1):
@@ -1449,15 +1588,15 @@ def _split_by_lengths(text: str, lengths: list[int]) -> list[str]:
 
 _CMAP_RANGE_RE = re.compile(r"^<([0-9a-f]{4})>\s*<([0-9a-f]{4})>\s*<([0-9a-f]{4})>\s*$", re.I | re.M)
 _CMAP_CHAR_RE = re.compile(r"^<([0-9a-f]{4})>\s*<((?:[0-9a-f]{4})+)>\s*$", re.I | re.M)
-# Fonts such as Arial draw these pairs with one glyph, and MuPDF records the rarer character
+# Các font như Arial vẽ những cặp này bằng cùng một hình, và MuPDF ghi lại ký tự hiếm hơn
 _SHARED_GLYPHS = {"\u00a0": " ", "\u00ad": "-"}
 
 
 def _compact_character_maps(doc: Any) -> None:
-    """Rewrite each font's glyph-to-text map to hold only the characters used in `doc`.
+    """Viết lại bảng tra hình vẽ sang chữ của mỗi font, chỉ giữ các ký tự có trong `doc`.
 
-    MuPDF writes an entry for every glyph of the full font. Microsoft Word cannot read that
-    map when it opens the PDF and shows raw glyph numbers (`Takuto` becomes `7DNXWR`).
+    MuPDF ghi một dòng cho mọi hình của cả font. Microsoft Word không đọc được bảng đó
+    khi mở PDF và hiện ra số hiệu hình (`Takuto` thành `7DNXWR`).
     """
     used = {
         _SHARED_GLYPHS.get(ch, ch) for page in doc for ch in page.get_text() if ch not in "\r\n"
@@ -1479,7 +1618,7 @@ def _compact_character_maps(doc: Any) -> None:
         entries: list[str] = []
         for glyph, text in sorted(glyphs.items()):
             text = _SHARED_GLYPHS.get(text, text)
-            # Ligature glyphs (`fi`) are read back as their separate letters
+            # Chữ ghép (`fi`) được đọc lại thành từng chữ rời
             if set(text) <= used or set(unicodedata.normalize("NFKC", text)) <= used:
                 encoded = text.encode("utf-16-be", "surrogatepass").hex().upper()
                 entries.append(f"<{glyph:04X}> <{encoded}>")
@@ -1503,7 +1642,7 @@ def _compact_character_maps(doc: Any) -> None:
 
 @dataclass(slots=True)
 class _TextLayer:
-    """What a quick look at the embedded text of the whole file tells, before any page is analysed."""
+    """Những gì biết được khi xem nhanh chữ có sẵn của cả file, trước khi phân tích từng trang."""
 
     paragraphs: list[str]
     lines: list[str]
@@ -1518,7 +1657,7 @@ async def _read_text_layer(doc: Any) -> _TextLayer:
     has_scans = False
     for page in doc:
         page_has_text = False
-        for block in page.get_text("dict").get("blocks") or []:
+        for block in read_page_text(page).get("blocks") or []:
             wrapped: list[str] = []
             bottom = 0.0
             for line in block.get("lines") or []:
@@ -1528,15 +1667,15 @@ async def _read_text_layer(doc: Any) -> _TextLayer:
                     continue
                 page_has_text = True
                 lines.append(text)
-                # Text beside the previous line is another table cell: figures of neighbouring
-                # cells must not be read together as a phone number
+                # Chữ nằm cạnh dòng trước là một ô bảng khác: số liệu của các ô cạnh nhau
+                # không được đọc liền thành số điện thoại
                 _, y0, _, y1 = line["bbox"]
                 if wrapped and (y0 + y1) / 2 < bottom:
                     paragraphs.append(_join_lines_smart(wrapped))
                     wrapped = []
                 bottom = y1
                 if not is_translatable_segment(text):
-                    # An address or number on its own is never sent, but may end the text above it
+                    # Địa chỉ hay con số đứng một mình không được gửi đi, nhưng có thể là phần cuối của đoạn trên
                     if wrapped:
                         paragraphs.append(_join_lines_smart([*wrapped, text]))
                     wrapped = []
@@ -1548,7 +1687,7 @@ async def _read_text_layer(doc: Any) -> _TextLayer:
             if wrapped:
                 paragraphs.append(_join_lines_smart(wrapped))
         has_scans = has_scans or (not page_has_text and bool(page.get_images()))
-        await asyncio.sleep(0)  # let other requests through between pages
+        await asyncio.sleep(0)  # cho các yêu cầu khác chạy xen giữa các trang
     return _TextLayer(paragraphs, lines, max(sizes, key=lambda k: sizes[k], default=0.0), has_scans)
 
 
@@ -1560,13 +1699,13 @@ async def _analyse_page(
     layout_regions: list[PaddleLayoutRegion] = []
     ocr_blocks: list[ScannedOcrBlock] = []
     if settings is not None:
-        # PyMuPDF is not thread-safe: the page is drawn here, only the models run in a thread
+        # PyMuPDF không dùng được từ nhiều luồng: trang được vẽ ở đây, chỉ các model chạy trong luồng riêng
         pre_rendered = render_page_rgb_array(page, settings.render_dpi)
         frame = SimpleNamespace(rect=pymupdf.Rect(page.rect))
         layout_regions = await asyncio.to_thread(
             detect_page_layout_sync, frame, settings, pre_rendered=pre_rendered
         )
-        # Only trigger full PaddleOCR when page has zero embedded text spans (scanned PDF)
+        # Chỉ chạy PaddleOCR đầy đủ khi trang không có chữ nào (PDF scan)
         if settings.ocr_scanned_pdf and not (page.get_text("text") or "").strip():
             ocr_blocks = await asyncio.to_thread(
                 extract_scanned_page_ocr_sync,
@@ -1581,20 +1720,40 @@ async def _analyse_page(
     )
 
 
+def _norm_rect(rect: Any, frame: Any) -> tuple[float, float, float, float]:
+    """`(trái, trên, rộng, cao)` của `rect` theo tỉ lệ của trang."""
+    pw, ph = max(1.0, float(frame.width)), max(1.0, float(frame.height))
+    return (
+        round(max(0.0, (rect.x0 - frame.x0) / pw), 4),
+        round(max(0.0, (rect.y0 - frame.y0) / ph), 4),
+        round(min(1.0, rect.width / pw), 4),
+        round(min(1.0, rect.height / ph), 4),
+    )
+
+
+def _block_preview(
+    slot: _PdfTextSlot, text: str, math: list[InlineMath], frame: Any
+) -> dict[str, Any]:
+    """Những gì giao diện cần để đặt một khối đã dịch lên trang gốc."""
+    return {
+        "page_number": slot.page_index + 1,
+        "cover": list(_norm_rect(slot.redact_rect, frame)),
+        "rect": list(_norm_rect(slot.insert_rect, frame)),
+        "text": restore(strip_tags(text).strip(), math, markup=False),
+        "pieces": [
+            [restore(piece, math, markup=False), bold] for piece, bold in bold_pieces(text.strip())
+        ],
+        "font_size": round(slot.font_size / max(1.0, float(frame.width)), 5),
+        "bold": slot.is_bold,
+        "italic": slot.is_italic,
+        "align": slot.align,
+    }
+
+
 def _page_meta(
     page: Any, page_index: int, first_index: int, items: list[tuple[_PdfTextSlot, str, list[InlineMath]]]
 ) -> PdfPageMeta:
     frame = page.rect
-    pw, ph = max(1.0, float(frame.width)), max(1.0, float(frame.height))
-
-    def _norm(rect: Any) -> tuple[float, float, float, float]:
-        return (
-            round(max(0.0, (rect.x0 - frame.x0) / pw), 4),
-            round(max(0.0, (rect.y0 - frame.y0) / ph), 4),
-            round(min(1.0, rect.width / pw), 4),
-            round(min(1.0, rect.height / ph), 4),
-        )
-
     return PdfPageMeta(
         page_number=page_index + 1,
         width=round(float(frame.width), 2),
@@ -1603,10 +1762,10 @@ def _page_meta(
             PdfSlotBox(
                 index=index,
                 page_number=page_index + 1,
-                orig_norm_rect=_norm(slot.redact_rect),
-                trans_norm_rect=_norm(slot.insert_rect),
+                orig_norm_rect=_norm_rect(slot.redact_rect, frame),
+                trans_norm_rect=_norm_rect(slot.insert_rect, frame),
                 source_text=restore(slot.text.strip(), slot.math, markup=False),
-                translated_text=restore(text.strip(), math, markup=False),
+                translated_text=restore(strip_tags(text).strip(), math, markup=False),
             )
             for index, (slot, text, math) in enumerate(items, start=first_index)
         ],
@@ -1619,16 +1778,17 @@ def _draw_translated_page(
     *,
     target_lang: str,
     archive: Any,
+    original: Any | None = None,
 ) -> None:
-    """Replace the text of one page by its translation."""
+    """Thay chữ của một trang bằng bản dịch. `original` là chính trang đó, chưa sửa."""
     import pymupdf
 
-    # Text that did not change (references, names, code) keeps its original appearance
-    page_items = [item for item in all_items if item[1].strip() != item[0].text.strip()]
+    # Chữ không đổi (tài liệu tham khảo, tên, mã) thì giữ nguyên hình dáng gốc
+    page_items = [item for item in all_items if strip_tags(item[1]).strip() != item[0].text.strip()]
     if not page_items:
         return
-    # Text is laid out on a separate sheet whose fonts are subset before it is placed,
-    # otherwise every text box would embed its own full copy of the fonts.
+    # Chữ được đặt trên một tờ riêng, rút gọn font xong mới ghép vào trang,
+    # nếu không thì mỗi khung chữ sẽ nhúng nguyên một bộ font.
     sheet_doc = pymupdf.open() if page.rotation == 0 else None
     sheet = (
         sheet_doc.new_page(width=page.rect.width, height=page.rect.height)
@@ -1645,7 +1805,7 @@ def _draw_translated_page(
             images=pymupdf.PDF_REDACT_IMAGE_NONE,
             graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
         )
-        # Fraction bars and root tops of formulas that are drawn again with the text
+        # Gạch phân số và nét căn của những công thức được vẽ lại cùng với chữ
         bars = [
             bar for bar in _short_rules(page)
             if any(
@@ -1664,9 +1824,13 @@ def _draw_translated_page(
                 graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
                 text=pymupdf.PDF_REDACT_TEXT_NONE,
             )
+        if original is not None and page.rotation == 0 and page.cropbox == page.mediabox:
+            replaced = [(slot.redact_rect, slot.font_size) for slot, _, _ in page_items]
+            for box in find_erased_letters(original, page, replaced):
+                page.show_pdf_page(box, original.parent, original.number, clip=box)
     for slot, tr_text, math in page_items:
         if slot.bg_fill_rgb is not None:
-            # Erase scanned raster text smoothly using sampled paper background color
+            # Che chữ trên ảnh scan bằng màu nền giấy đã lấy mẫu
             page.draw_rect(
                 slot.redact_rect,
                 color=None,
@@ -1703,25 +1867,22 @@ async def translate_pdf_bytes(
     file_bytes: bytes,
     *,
     batch_translator: BatchSegmentTranslator,
-    source_lang: SourceLang = "auto",
-    target_lang: TargetLang = "vi",
-    mode: TranslationMode = "public",
-    internal_model: str | None = None,
-    tone: str | None = None,
-    is_confidential: bool = False,
-    glossary: dict[str, str] | None = None,
-    do_not_translate: list[str] | None = None,
+    options: TranslationOptions | None = None,
     paddle_settings: PaddleLayoutSettings | None = None,
     progress_cb: ProgressCallback | None = None,
     on_layout: Callable[[list[PdfPageMeta]], None] | None = None,
     on_page: Callable[[PdfPageMeta, bytes], None] | None = None,
+    on_blocks: Callable[[list[dict[str, Any]]], None] | None = None,
 ) -> tuple[bytes, str, BatchTranslationStats, list[PdfPageMeta]]:
-    """Translate a PDF file in-place preserving layout, tables, graphics, images, and typography.
+    """Dịch PDF tại chỗ, giữ bố cục, bảng, hình vẽ, ảnh và kiểu chữ.
 
-    Pages are finished one by one: `on_layout` gets the empty pages at the start and `on_page` each
-    translated page, with a one-page PDF of it, while later pages are still being analysed.
+    Các trang xong lần lượt: `on_layout` nhận các trang trống lúc đầu, `on_page` nhận từng trang đã
+    dịch kèm file PDF một trang, trong khi các trang sau vẫn đang được phân tích.
+    `on_blocks` nhận các khối đã dịch của trang trước khi trang được vẽ lại.
     """
     import pymupdf
+
+    options = options or TranslationOptions()
 
     try:
         doc = pymupdf.open(stream=file_bytes, filetype="pdf")
@@ -1736,7 +1897,7 @@ async def translate_pdf_bytes(
             "File PDF đang được đặt mật khẩu bảo vệ. Vui lòng gỡ mật khẩu trước khi dịch."
         )
 
-    # Pages are read from an untouched copy while finished ones are redrawn in `doc`
+    # Trang được đọc từ bản sao chưa sửa, còn trang đã dịch thì vẽ lại trong `doc`
     source = pymupdf.open(stream=file_bytes, filetype="pdf")
     settings = paddle_settings if paddle_settings is not None and paddle_settings.enabled else None
     page_total = len(doc)
@@ -1744,7 +1905,7 @@ async def translate_pdf_bytes(
 
     async def _analyse(page_index: int) -> list[_PdfTextSlot]:
         async with one_at_a_time:
-            return await _analyse_page(source[page_index], page_index, settings, source_lang)
+            return await _analyse_page(source[page_index], page_index, settings, options.source_lang)
 
     analyses: list[asyncio.Task[list[_PdfTextSlot]]] = []
     try:
@@ -1754,24 +1915,17 @@ async def translate_pdf_bytes(
         analyses = [asyncio.create_task(_analyse(i)) for i in range(page_total)]
         paragraphs, lines = layer.paragraphs, layer.lines
         if layer.has_scans and settings is not None and settings.ocr_scanned_pdf:
-            # The privacy check needs the text of every page, which scans only have after OCR
+            # Kiểm tra riêng tư cần chữ của mọi trang, mà bản scan chỉ có chữ sau khi OCR
             read = [slot.text for page_slots in await asyncio.gather(*analyses) for slot in page_slots]
             paragraphs = [*paragraphs, *read]
             lines = [*lines, *(line for text in read for line in text.split("\n"))]
 
-        tone = resolve_document_tone(tone, target_lang, lines)
-        academic = is_academic(tone, target_lang)
+        options = replace(
+            options, tone=resolve_document_tone(options.tone, options.target_lang, lines)
+        )
+        academic = is_academic(options.tone, options.target_lang)
         page_widths = [float(page.rect.width) for page in doc]
         context = DocumentContext(text="\n\n".join(paragraphs))
-        options: dict[str, Any] = {
-            "source_lang": source_lang,
-            "target_lang": target_lang,
-            "mode": mode,
-            "internal_model": internal_model,
-            "tone": tone,
-            "glossary": glossary,
-            "do_not_translate": do_not_translate,
-        }
         archive = _build_font_archive()
         stats: BatchTranslationStats | None = None
         page_metas: list[PdfPageMeta] = []
@@ -1788,7 +1942,7 @@ async def translate_pdf_bytes(
                     await result
 
         for p_idx in range(page_total):
-            # The last sentence of a paper's page may go on at the top of the next one
+            # Câu cuối của một trang bài báo có thể nối tiếp ở đầu trang sau
             last_needed = min(page_total - 1, p_idx + 1) if academic else p_idx
             while len(page_starts) <= last_needed:
                 page_slots = await analyses[len(page_starts)]
@@ -1814,18 +1968,45 @@ async def translate_pdf_bytes(
                     texts: list[str] = []
                     math: list[InlineMath] = []
                     for i in group:
-                        texts.append(shift_tokens(all_slots[i].text, len(math)))
+                        texts.append(shift_tokens(all_slots[i].tagged_text, len(math)))
                         math = math + all_slots[i].math
                     source_segments.append(_join_lines_smart(texts) if len(texts) > 1 else texts[0])
                     group_math.append(math)
+
+                def _pieces(group: list[int], text: str) -> list[str]:
+                    if len(group) == 1:
+                        return [text]
+                    return close_tags(
+                        _split_by_lengths(text, [len(all_slots[i].text) for i in group])
+                    )
+
+                def _show_group(
+                    g: int,
+                    text: str,
+                    groups: list[list[int]] = groups,
+                    group_math: list[list[InlineMath]] = group_math,
+                    sources: list[str] = source_segments,
+                ) -> None:
+                    if not same_tokens(sources[g], text):
+                        return  # Được dịch lại ở bên dưới
+                    blocks = [
+                        _block_preview(
+                            all_slots[i], piece, group_math[g], source[all_slots[i].page_index].rect
+                        )
+                        for i, piece in zip(groups[g], _pieces(groups[g], text))
+                        if strip_tags(piece).strip() != all_slots[i].text.strip()
+                    ]
+                    if blocks:
+                        on_blocks(blocks)
+
                 translated_groups, part = await batch_translator.translate_segments(
                     source_segments,
-                    is_confidential=is_confidential,
+                    options=options,
                     progress_cb=_progress,
+                    segment_cb=_show_group if on_blocks is not None else None,
                     context=context,
-                    **options,
                 )
-                # A model that dropped a formula token gets the sentence with the formula written out
+                # Khi model làm mất mã công thức, câu được dịch lại với công thức viết thẳng ra
                 broken = [
                     g for g, (src, out) in enumerate(zip(source_segments, translated_groups))
                     if not same_tokens(src, out)
@@ -1833,9 +2014,11 @@ async def translate_pdf_bytes(
                 if broken:
                     retried, _ = await batch_translator.translate_segments(
                         [restore(source_segments[g], group_math[g], markup=False) for g in broken],
-                        # The rest of the document may be private even if these sentences are not
-                        is_confidential=is_confidential or part.privacy_level == "private",
-                        **options,
+                        # Phần còn lại của tài liệu có thể riêng tư dù các câu này thì không
+                        options=replace(
+                            options,
+                            is_confidential=options.is_confidential or part.privacy_level == "private",
+                        ),
                     )
                     for g, text in zip(broken, retried):
                         translated_groups[g] = text
@@ -1844,18 +2027,19 @@ async def translate_pdf_bytes(
                     stats = merge_stats(stats, part)
 
                 for group, group_text, math in zip(groups, translated_groups, group_math):
-                    pieces = (
-                        _split_by_lengths(group_text, [len(all_slots[i].text) for i in group])
-                        if len(group) > 1
-                        else [group_text]
-                    )
-                    for i, piece in zip(group, pieces):
+                    for i, piece in zip(group, _pieces(group, group_text)):
                         translated[i] = (piece, math)
 
             start = page_starts[p_idx]
             end = page_starts[p_idx + 1] if p_idx + 1 < len(page_starts) else len(all_slots)
             items = [(all_slots[i], *translated[i]) for i in range(start, end)]
-            _draw_translated_page(doc[p_idx], items, target_lang=target_lang, archive=archive)
+            _draw_translated_page(
+                doc[p_idx],
+                items,
+                target_lang=options.target_lang,
+                archive=archive,
+                original=source[p_idx],
+            )
             meta = _page_meta(doc[p_idx], p_idx, start + 1, items)
             page_metas.append(meta)
             if on_page is not None:
@@ -1877,7 +2061,7 @@ async def translate_pdf_bytes(
 
 
 def render_pdf_page_png(pdf_bytes: bytes, page_number: int, *, dpi: int = 144) -> bytes:
-    """Render 1-indexed `page_number` of `pdf_bytes` to PNG bytes for visual comparison."""
+    """Vẽ trang `page_number` (đếm từ 1) của `pdf_bytes` thành PNG để đối chiếu."""
     import pymupdf
 
     safe_dpi = max(72, min(220, dpi))

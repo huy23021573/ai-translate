@@ -1,12 +1,12 @@
-"""6-step Hybrid Translation Pipeline orchestrator (sync JSON & SSE streaming).
+"""Điều phối quy trình dịch 6 bước (trả JSON một lần hoặc stream SSE).
 
-Steps:
-1. Language Detection + Mismatch Detection (`auto` -> `en`, `ko`, `ja`, `zh-CN`, `zh-TW`)
-2. Routing & Privacy Firewall (PII scan, confidential flag, Public vs Internal mode)
-3. Translation Memory Cache lookup (keyed by text + lang + tone + glossary_version + privacy_level)
-4. Format Preservation, Smart Chunking (smaller chunks for CJK + sliding `previous_context`) & Glossary Filtering
-5. Provider Execution with Safe Fallback, Circuit Breaker, SSE Streaming & CJK-Leakage Auto-Retry
-6. Post-processing (preamble & `<think>` cleanup, format integrity & CJK leak checks) + Cache write + Observability
+Các bước:
+1. Nhận diện ngôn ngữ và phát hiện chọn nhầm (`auto` -> `en`, `ko`, `ja`, `zh-CN`, `zh-TW`)
+2. Chọn đường đi và chặn lộ dữ liệu (quét dữ liệu cá nhân, cờ bảo mật, chế độ Public hoặc Internal)
+3. Tra bộ nhớ dịch (khóa theo văn bản + ngôn ngữ + văn phong + phiên bản thuật ngữ + mức riêng tư)
+4. Giữ định dạng, chia phần (CJK chia ngắn hơn, kèm `previous_context`) và lọc thuật ngữ
+5. Gọi model, có dự phòng an toàn, ngắt mạch, stream SSE và tự sửa chữ CJK còn sót
+6. Làm sạch bản dịch (lời mở đầu, `<think>`, định dạng, chữ còn sót), ghi cache và số liệu
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import json
 import time
 import uuid
 from collections.abc import AsyncIterator
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 from app.core.config import Settings
@@ -37,7 +37,6 @@ from app.pipeline.chunker import TextChunk
 from app.pipeline.glossary import Glossary, GlossaryMatch, filter_safe_default_dnt
 from app.pipeline.lang_detect import resolve_segment_language, resolve_source_language
 from app.pipeline.lang_runs import plan_chunks
-from app.prompts.translation_prompt import is_translategemma_model
 from app.pipeline.postprocess import (
     build_fidelity_retry_note,
     build_leak_retry_note,
@@ -50,14 +49,13 @@ from app.pipeline.postprocess import (
     looks_truncated,
     replace_leaked_segment_cleanly,
 )
+from app.prompts.translation_prompt import is_translategemma_model
 from app.providers.base import (
     AllProvidersFailedError,
-    ProviderError,
     ProviderRequest,
-    ProviderResult,
     TranslationProvider,
 )
-from app.providers.failure_message import describe_failure
+from app.routing.fallback import ProviderAttempts
 from app.routing.router import RoutingDecision, TranslationRouter
 
 
@@ -65,8 +63,64 @@ def _format_sse(event: str, payload: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
+def _elapsed_ms(start: float) -> float:
+    return round((time.perf_counter() - start) * 1000, 2)
+
+
+@dataclass(slots=True)
+class _Job:
+    """Những gì đã biết về một yêu cầu trước khi gọi model."""
+
+    request: TranslateRequest
+    request_id: str
+    detected_lang: DetectedLang
+    actual_lang: DetectedLang
+    lang_mismatch: bool
+    tone: str
+    glossary: Glossary
+    glossary_match: GlossaryMatch
+    decision: RoutingDecision
+    cache_key: str
+
+    @property
+    def is_private(self) -> bool:
+        return self.decision.is_private
+
+    @property
+    def preferred_model(self) -> str | None:
+        return self.request.internal_model if self.is_private else None
+
+    def log_fields(self) -> dict[str, Any]:
+        """Các trường có mặt trong mọi dòng nhật ký của yêu cầu này."""
+        return {
+            "request_id": self.request_id,
+            "detected_lang": self.detected_lang,
+            "actual_detected_lang": self.actual_lang,
+            "lang_mismatch": self.lang_mismatch,
+            "routing_reason": self.decision.reason,
+            "privacy_level": self.decision.privacy_level,
+            "pii_types_detected": list(self.decision.pii_scan.pii_types),
+        }
+
+    def reply_fields(self) -> dict[str, Any]:
+        """Các trường chung của câu trả lời JSON và sự kiện `meta` khi stream."""
+        return {
+            "request_id": self.request_id,
+            "source_lang_requested": self.request.source_lang,
+            "detected_lang": self.detected_lang,
+            "actual_detected_lang": self.actual_lang,
+            "lang_mismatch": self.lang_mismatch,
+            "target_lang": self.request.target_lang,
+            "routing_reason": self.decision.reason,
+            "privacy_level": self.decision.privacy_level,
+            "pii_detected": self.decision.pii_scan.has_pii,
+            "pii_types": list(self.decision.pii_scan.pii_types),
+            "glossary_terms_applied": self.glossary_match.matched_keys,
+        }
+
+
 class TranslationService:
-    """Orchestrates the full 2-mode hybrid translation pipeline."""
+    """Điều phối toàn bộ quy trình dịch 2 chế độ."""
 
     def __init__(
         self,
@@ -83,44 +137,154 @@ class TranslationService:
         self.base_glossary = base_glossary
         self.metrics = metrics
 
-    def _prepare_context(
-        self, request: TranslateRequest
-    ) -> tuple[DetectedLang, DetectedLang, bool, str, Glossary, Any, RoutingDecision]:
+    def _prepare(self, request: TranslateRequest) -> _Job:
         detected_lang, actual_lang, lang_mismatch = resolve_source_language(
             request.text, request.source_lang
         )
-        effective_tone = (request.tone or "").strip() or self.settings.default_tone
-        # Base default glossary has Vietnamese target terms; only merge its `terms` when translating into `vi`
-        effective_base = (
+        tone = (request.tone or "").strip() or self.settings.default_tone
+        # Bảng thuật ngữ mặc định có nghĩa tiếng Việt, nên chỉ dùng `terms` khi dịch sang `vi`
+        base = (
             self.base_glossary
             if request.target_lang == "vi"
             else Glossary(terms={}, do_not_translate=self.base_glossary.do_not_translate)
         )
-        effective_base = with_academic_terms(
-            effective_base, request.tone, request.target_lang
-        )
-        merged_glossary = effective_base.merge(
+        glossary = with_academic_terms(base, request.tone, request.target_lang).merge(
             extra_terms=request.glossary,
             extra_dnt=request.do_not_translate,
         )
-        glossary_match = merged_glossary.filter_for_text(request.text)
         decision = self.router.route(
             text=request.text,
             mode=request.mode,
             is_confidential=request.is_confidential,
         )
-        return (
-            detected_lang,
-            actual_lang,
-            lang_mismatch,
-            effective_tone,
-            merged_glossary,
-            glossary_match,
-            decision,
+        if decision.is_private:
+            model = self.resolve_internal_model(request.internal_model, request.tone)
+            request = request.model_copy(update={"internal_model": model})
+        cache_key = build_cache_key(
+            text=request.text,
+            source_lang=detected_lang,
+            target_lang=request.target_lang,
+            tone=tone,
+            glossary_version=glossary.version,
+            privacy_level=decision.privacy_level,
+            model_hint=(request.internal_model or "").strip() if decision.is_private else "",
+        )
+        return _Job(
+            request=request,
+            request_id=f"req_{uuid.uuid4().hex[:12]}",
+            detected_lang=detected_lang,
+            actual_lang=actual_lang,
+            lang_mismatch=lang_mismatch,
+            tone=tone,
+            glossary=glossary,
+            glossary_match=glossary.filter_for_text(request.text),
+            decision=decision,
+            cache_key=cache_key,
         )
 
+    def _record_success(
+        self,
+        job: _Job,
+        provider_used: str,
+        *,
+        cache_hit: bool = False,
+        fallback_triggered: bool = False,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+    ) -> None:
+        self.metrics.record_success(
+            provider_used=provider_used,
+            detected_lang=job.detected_lang,
+            cache_hit=cache_hit,
+            fallback_triggered=fallback_triggered,
+            is_private=job.is_private,
+            pii_detected=job.decision.pii_scan.has_pii,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+        )
+
+    async def _kept_text(self, chunk: TextChunk, job: _Job) -> str:
+        """Chữ của đoạn được giữ nguyên; danh mục tham khảo có thêm bản dịch tên bài."""
+        if not chunk.is_reference:
+            return chunk.text
+        return await self.translate_reference_titles(
+            chunk.text, job.request, is_private=job.is_private
+        )
+
+    def _chunk_request(self, chunk: TextChunk, job: _Job) -> ProviderRequest:
+        glossary = job.glossary.filter_for_text(chunk.text)
+        strict_terms, strict_dnt = self._build_strict_glossary_payload(
+            glossary, job.request.do_not_translate
+        )
+        return ProviderRequest(
+            text=chunk.text,
+            source_lang=chunk.lang,
+            target_lang=job.request.target_lang,
+            tone=job.tone,
+            glossary_section=glossary.format_prompt_section(),
+            previous_context=chunk.previous_context,
+            preferred_model=job.preferred_model,
+            strict_terms=strict_terms,
+            strict_dnt=strict_dnt,
+            metadata={"request_id": job.request_id, "chunk_index": str(chunk.index)},
+        )
+
+    async def _check_and_cache(
+        self,
+        job: _Job,
+        chunks: list[TextChunk],
+        final_text: str,
+        *,
+        leak_lang: str,
+        allowed_terms: list[str],
+        provider_used: str,
+        model_used: str,
+        input_tokens: int,
+        output_tokens: int,
+    ) -> list[str]:
+        """Kiểm tra bản dịch hoàn chỉnh, lưu cache nếu đạt và trả về các cảnh báo."""
+        request = job.request
+        format_warnings = check_format_integrity(request.text, final_text)
+        is_paper = is_academic(request.tone, request.target_lang)
+        lost_numbers = missing_numbers(request.text, final_text) if is_paper else []
+        if lost_numbers:
+            format_warnings.append(f"number_mismatch:{', '.join(lost_numbers[:8])}")
+        # Danh mục tham khảo được phép giữ chữ viết gốc
+        checked_text = (
+            "".join(part for is_ref, part in split_reference_sections(final_text) if not is_ref)
+            if is_paper
+            else final_text
+        )
+        remaining_leaks = find_leaked_source_segments(
+            checked_text,
+            source_lang=leak_lang,
+            target_lang=request.target_lang,
+            allowed_terms=allowed_terms,
+        )
+        if remaining_leaks:
+            format_warnings.append(f"cjk_leakage:{','.join(remaining_leaks[:5])}")
+        incomplete = self._is_incomplete(chunks, final_text, request, allowed_terms)
+        if incomplete:
+            format_warnings.append("untranslated_or_missing_text")
+
+        # Chỉ lưu cache bản dịch sạch, không sót chữ của ngôn ngữ nguồn
+        if final_text and not remaining_leaks and not incomplete and not lost_numbers:
+            await self.cache.set(
+                job.cache_key,
+                CachedTranslation(
+                    translated_text=final_text,
+                    provider_used=provider_used,
+                    model_used=model_used,
+                    detected_lang=job.detected_lang,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    format_warnings=format_warnings,
+                ),
+            )
+        return format_warnings
+
     def resolve_internal_model(self, requested: str | None, tone: str | None) -> str | None:
-        """Academic rules need an instruction-following model; TranslateGemma takes no rules."""
+        """Luật học thuật cần model biết làm theo lời dặn; TranslateGemma không nhận luật nào."""
         cleaned = (requested or "").strip()
         if cleaned or not is_academic(tone):
             return cleaned or None
@@ -131,7 +295,7 @@ class TranslationService:
     async def translate_reference_titles(
         self, text: str, request: TranslateRequest, *, is_private: bool
     ) -> str:
-        """Keep a reference list verbatim, adding `[translation]` after each CJK title."""
+        """Giữ nguyên danh mục tham khảo, thêm `[bản dịch]` sau mỗi tên bài CJK."""
         titles = list(dict.fromkeys(find_cjk_reference_titles(text)))
         limit = asyncio.Semaphore(4)
 
@@ -160,7 +324,7 @@ class TranslationService:
 
     @staticmethod
     def _finalize_text(text: str, request: TranslateRequest) -> str:
-        # Document segments are glossed once per document by the batch translator
+        # Đoạn của tài liệu được phần dịch theo lô chú giải một lần cho cả tài liệu
         if request.document_context is None and is_academic(request.tone, request.target_lang):
             parts = [
                 part if is_ref else vietnamese_number_style(part)
@@ -172,7 +336,7 @@ class TranslationService:
     def _plan_chunks(
         self, request: TranslateRequest, detected_lang: DetectedLang, *, is_private: bool
     ) -> tuple[list[TextChunk], str]:
-        """Return language-aware chunks and the source language to use for leak checks."""
+        """Trả về các phần đã chia theo ngôn ngữ và ngôn ngữ nguồn dùng để tìm chữ còn sót."""
         chunking = self.settings.chunking
         academic = is_academic(request.tone, request.target_lang)
         max_chars_cjk = chunking.max_chars_cjk
@@ -229,7 +393,7 @@ class TranslationService:
         provider: TranslationProvider,
         allowed_terms: list[str],
     ) -> tuple[str, int, int]:
-        """Retry once when prose was left untranslated or a large part is missing."""
+        """Dịch lại một lần khi còn câu chưa dịch hoặc thiếu nhiều nội dung."""
         if base_request.source_lang == base_request.target_lang or (
             decision.is_private and not provider.is_internal
         ):
@@ -296,73 +460,20 @@ class TranslationService:
             filter_safe_default_dnt(chunk_glossary.do_not_translate, explicit_user_dnt),
         )
 
-    async def _execute_with_fallback(
-        self,
-        *,
-        decision: RoutingDecision,
-        provider_request: ProviderRequest,
-    ) -> tuple[ProviderResult, TranslationProvider, bool, str | None]:
-        candidates = self.router.assert_safe_candidates(decision)
-        if not candidates:
-            scope = "internal" if decision.is_private else "available"
-            raise AllProvidersFailedError(
-                f"No {scope} translation providers available for request.",
-                is_private=decision.is_private,
-                errors=["no_healthy_candidates"],
-                pii_types=decision.pii_scan.pii_types,
-            )
-
-        errors: list[str] = []
-        causes: list[tuple[str, str]] = []
-        primary_name = candidates[0].name
-        for idx, provider in enumerate(candidates):
-            # Defense-in-depth check before every single outbound call.
-            if decision.is_private and not provider.is_internal:
-                errors.append(f"{provider.name}:blocked_by_privacy_firewall")
-                continue
-            breaker = self.router.get_breaker(provider.name)
-            try:
-                result = await provider.translate(provider_request)
-                breaker.record_success()
-                fallback_triggered = idx > 0
-                return (
-                    result,
-                    provider,
-                    fallback_triggered,
-                    primary_name if fallback_triggered else None,
-                )
-            except ProviderError as exc:
-                breaker.record_failure()
-                errors.append(f"{provider.name}:{exc}")
-                causes.append((provider.name, exc.reason))
-            except Exception as exc:
-                breaker.record_failure()
-                errors.append(f"{provider.name}:{type(exc).__name__}")
-                causes.append((provider.name, "unknown"))
-
-        raise AllProvidersFailedError(
-            "All permitted translation providers failed.",
-            is_private=decision.is_private,
-            errors=errors,
-            causes=causes,
-            pii_types=decision.pii_scan.pii_types,
-        )
-
     async def _maybe_repair_cjk_leakage(
         self,
         *,
-        chunk_text: str,
         cleaned_translation: str,
         base_request: ProviderRequest,
         decision: RoutingDecision,
         provider: TranslationProvider,
         allowed_cjk_terms: list[str],
     ) -> tuple[str, bool, int, int]:
-        """Repair leaked CJK fragments via targeted sentence-level post-editing.
+        """Sửa cụm CJK còn sót bằng cách chỉnh lại đúng câu bị lỗi.
 
-        Repairs ONLY the affected sentence(s) in Vietnamese context (fast & avoids
-        re-triggering CJK token attraction from long source passages).
-        Returns `(final_chunk_text, repaired_flag, extra_in_tokens, extra_out_tokens)`.
+        CHỈ sửa các câu có lỗi, trong ngữ cảnh bản dịch (nhanh, và tránh
+        để model lại bị kéo theo chữ CJK của đoạn gốc dài).
+        Trả về `(bản dịch cuối, đã sửa, token vào thêm, token ra thêm)`.
         """
         if decision.is_private and not provider.is_internal:
             return cleaned_translation, False, 0, 0
@@ -390,8 +501,8 @@ class TranslationService:
             current_sent = broken_sent
             remaining_leaks = leaks
 
-            # Stage 1: Targeted sentence-level post-edit (for instruction LLMs like Qwen/Gemini;
-            # skipped for TranslateGemma which translates pure source phrases directly in Stage 2).
+            # Bước 1: chỉnh lại đúng câu bị lỗi (cho model làm theo lời dặn như Qwen/Gemini;
+            # bỏ qua với TranslateGemma, model này dịch thẳng cụm từ gốc ở bước 2).
             if not use_tg_mode:
                 retry_req = ProviderRequest(
                     text=broken_sent,
@@ -430,7 +541,7 @@ class TranslationService:
                 except Exception:
                     pass
 
-            # Stage 2: Micro-phrase translation fallback for stubborn leaked fragments.
+            # Bước 2: dịch riêng từng cụm ngắn vẫn còn sót.
             for seg in remaining_leaks:
                 phrase_req = ProviderRequest(
                     text=seg,
@@ -494,102 +605,48 @@ class TranslationService:
         return list(glossary.do_not_translate) + list(glossary.terms.values())
 
     async def translate(self, request: TranslateRequest) -> TranslateResponse:
-        request_id = f"req_{uuid.uuid4().hex[:12]}"
         start = time.perf_counter()
+        job = self._prepare(request)
+        request, decision = job.request, job.decision
 
-        (
-            detected_lang,
-            actual_lang,
-            lang_mismatch,
-            effective_tone,
-            merged_glossary,
-            glossary_match,
-            decision,
-        ) = self._prepare_context(request)
-        if decision.is_private:
-            request = request.model_copy(
-                update={
-                    "internal_model": self.resolve_internal_model(
-                        request.internal_model, request.tone
-                    )
-                }
+        # Bước 2: tìm trong bộ nhớ dịch
+        cached = None if request.skip_cache else await self.cache.get(job.cache_key)
+        if cached is not None:
+            latency_ms = _elapsed_ms(start)
+            self._record_success(job, cached.provider_used, cache_hit=True)
+            log_translation_event(
+                "translation_completed",
+                **job.log_fields(),
+                provider_used=cached.provider_used,
+                cache_hit=True,
+                latency_ms=latency_ms,
+                input_tokens=0,
+                output_tokens=0,
+                fallback_triggered=False,
+                cjk_leakage_repaired=False,
+                chunk_count=1,
+                format_warnings_count=len(cached.format_warnings or []),
+            )
+            return TranslateResponse(
+                **job.reply_fields(),
+                translated_text=self._finalize_text(cached.translated_text, request),
+                provider_used=cached.provider_used,
+                model_used=cached.model_used,
+                cache_hit=True,
+                fallback_triggered=False,
+                chunk_count=1,
+                cjk_leakage_repaired=False,
+                format_warnings=list(cached.format_warnings or []),
+                latency_ms=latency_ms,
+                input_tokens=0,
+                output_tokens=0,
             )
 
-        model_hint = (request.internal_model or "").strip() if decision.is_private else ""
-        cache_key = build_cache_key(
-            text=request.text,
-            source_lang=detected_lang,
-            target_lang=request.target_lang,
-            tone=effective_tone,
-            glossary_version=merged_glossary.version,
-            privacy_level=decision.privacy_level,
-            model_hint=model_hint,
-        )
-
-        # Step 2: Translation Memory lookup
-        if not request.skip_cache:
-            cached = await self.cache.get(cache_key)
-            if cached is not None:
-                latency_ms = round((time.perf_counter() - start) * 1000, 2)
-                self.metrics.record_success(
-                    provider_used=cached.provider_used,
-                    detected_lang=detected_lang,
-                    cache_hit=True,
-                    fallback_triggered=False,
-                    is_private=decision.is_private,
-                    pii_detected=decision.pii_scan.has_pii,
-                    input_tokens=0,
-                    output_tokens=0,
-                )
-                log_translation_event(
-                    "translation_completed",
-                    request_id=request_id,
-                    provider_used=cached.provider_used,
-                    detected_lang=detected_lang,
-                    actual_detected_lang=actual_lang,
-                    lang_mismatch=lang_mismatch,
-                    routing_reason=decision.reason,
-                    privacy_level=decision.privacy_level,
-                    pii_types_detected=list(decision.pii_scan.pii_types),
-                    cache_hit=True,
-                    latency_ms=latency_ms,
-                    input_tokens=0,
-                    output_tokens=0,
-                    fallback_triggered=False,
-                    cjk_leakage_repaired=False,
-                    chunk_count=1,
-                    format_warnings_count=len(cached.format_warnings or []),
-                )
-                return TranslateResponse(
-                    request_id=request_id,
-                    translated_text=self._finalize_text(cached.translated_text, request),
-                    source_lang_requested=request.source_lang,
-                    detected_lang=detected_lang,
-                    actual_detected_lang=actual_lang,
-                    lang_mismatch=lang_mismatch,
-                    target_lang=request.target_lang,
-                    provider_used=cached.provider_used,
-                    model_used=cached.model_used,
-                    routing_reason=decision.reason,
-                    privacy_level=decision.privacy_level,
-                    pii_detected=decision.pii_scan.has_pii,
-                    pii_types=list(decision.pii_scan.pii_types),
-                    cache_hit=True,
-                    fallback_triggered=False,
-                    chunk_count=1,
-                    cjk_leakage_repaired=False,
-                    glossary_terms_applied=glossary_match.matched_keys,
-                    format_warnings=list(cached.format_warnings or []),
-                    latency_ms=latency_ms,
-                    input_tokens=0,
-                    output_tokens=0,
-                )
-
-        # Step 3: Smart Chunking & Format Preservation (smaller chunk size for CJK)
+        # Bước 3: chia đoạn và giữ định dạng (đoạn CJK ngắn hơn)
         chunks, leak_lang = self._plan_chunks(
-            request, detected_lang, is_private=decision.is_private
+            request, job.detected_lang, is_private=job.is_private
         )
-        allowed_cjk_terms = self._allowed_cjk_terms(merged_glossary)
+        allowed_cjk_terms = self._allowed_cjk_terms(job.glossary)
 
         translated_chunks: list[str] = []
         total_input_tokens = 0
@@ -604,153 +661,68 @@ class TranslationService:
             for chunk in chunks:
                 translated_chunks.append(chunk.separator)
                 if chunk.is_passthrough:
-                    translated_chunks.append(
-                        await self.translate_reference_titles(
-                            chunk.text, request, is_private=decision.is_private
-                        )
-                        if chunk.is_reference
-                        else chunk.text
-                    )
+                    translated_chunks.append(await self._kept_text(chunk, job))
                     continue
 
-                chunk_glossary = merged_glossary.filter_for_text(chunk.text)
-                strict_terms, strict_dnt = self._build_strict_glossary_payload(
-                    chunk_glossary, request.do_not_translate
+                provider_req = self._chunk_request(chunk, job)
+                answer = await ProviderAttempts(self.router, decision).call(
+                    lambda provider, req=provider_req: provider.translate(req)
                 )
-                provider_req = ProviderRequest(
-                    text=chunk.text,
-                    source_lang=chunk.lang,
-                    target_lang=request.target_lang,
-                    tone=effective_tone,
-                    glossary_section=chunk_glossary.format_prompt_section(),
-                    previous_context=chunk.previous_context,
-                    preferred_model=request.internal_model if decision.is_private else None,
-                    strict_terms=strict_terms,
-                    strict_dnt=strict_dnt,
-                    metadata={"request_id": request_id, "chunk_index": str(chunk.index)},
+                result = answer.result
+                cleaned_chunk, repaired, extra_in, extra_out = await self._polish(
+                    clean_translation_output(result.translated_text, source_text=chunk.text),
+                    provider_req,
+                    decision,
+                    answer.provider,
+                    allowed_cjk_terms,
                 )
-                result, used_provider, chunk_fallback, chunk_from = (
-                    await self._execute_with_fallback(
-                        decision=decision,
-                        provider_request=provider_req,
-                    )
-                )
-                cleaned_chunk = clean_translation_output(
-                    result.translated_text, source_text=chunk.text
-                )
-                total_input_tokens += result.input_tokens
-                total_output_tokens += result.output_tokens
-
-                cleaned_chunk, extra_in, extra_out = await self._maybe_retry_unfaithful(
-                    cleaned_translation=cleaned_chunk,
-                    base_request=provider_req,
-                    decision=decision,
-                    provider=used_provider,
-                    allowed_terms=allowed_cjk_terms,
-                )
-                total_input_tokens += extra_in
-                total_output_tokens += extra_out
-
-                # Auto-detect & auto-retry if CJK characters leaked into Vietnamese output
-                cleaned_chunk, repaired, extra_in, extra_out = (
-                    await self._maybe_repair_cjk_leakage(
-                        chunk_text=chunk.text,
-                        cleaned_translation=cleaned_chunk,
-                        base_request=provider_req,
-                        decision=decision,
-                        provider=used_provider,
-                        allowed_cjk_terms=allowed_cjk_terms,
-                    )
-                )
-                total_input_tokens += extra_in
-                total_output_tokens += extra_out
-                if repaired:
-                    cjk_repaired_any = True
+                total_input_tokens += result.input_tokens + extra_in
+                total_output_tokens += result.output_tokens + extra_out
+                cjk_repaired_any = cjk_repaired_any or repaired
 
                 translated_chunks.append(cleaned_chunk)
                 last_provider_used = result.provider_name
                 last_model_used = result.model_name
-                if chunk_fallback:
+                if answer.fallback_triggered:
                     fallback_triggered_any = True
-                    fallback_from = fallback_from or chunk_from
+                    fallback_from = fallback_from or answer.fallback_from
         except AllProvidersFailedError as exc:
-            self.metrics.record_error(is_private=decision.is_private)
+            self.metrics.record_error(is_private=job.is_private)
             log_translation_event(
                 "translation_failed",
-                request_id=request_id,
-                detected_lang=detected_lang,
-                actual_detected_lang=actual_lang,
-                lang_mismatch=lang_mismatch,
-                routing_reason=decision.reason,
-                privacy_level=decision.privacy_level,
-                pii_types_detected=list(decision.pii_scan.pii_types),
+                **job.log_fields(),
                 cache_hit=False,
-                latency_ms=round((time.perf_counter() - start) * 1000, 2),
+                latency_ms=_elapsed_ms(start),
                 fallback_triggered=True,
                 error_count=len(exc.errors),
             )
             raise
 
         final_text = "".join(translated_chunks)
-        format_warnings = check_format_integrity(request.text, final_text)
-        is_paper = is_academic(request.tone, request.target_lang)
-        lost_numbers = missing_numbers(request.text, final_text) if is_paper else []
-        if lost_numbers:
-            format_warnings.append(f"number_mismatch:{', '.join(lost_numbers[:8])}")
-        # Reference lists legitimately keep their original script
-        checked_text = (
-            "".join(part for is_ref, part in split_reference_sections(final_text) if not is_ref)
-            if is_paper
-            else final_text
-        )
-        remaining_leaks = find_leaked_source_segments(
-            checked_text,
-            source_lang=leak_lang,
-            target_lang=request.target_lang,
+        format_warnings = await self._check_and_cache(
+            job,
+            chunks,
+            final_text,
+            leak_lang=leak_lang,
             allowed_terms=allowed_cjk_terms,
-        )
-        if remaining_leaks:
-            format_warnings.append(f"cjk_leakage:{','.join(remaining_leaks[:5])}")
-        incomplete = self._is_incomplete(chunks, final_text, request, allowed_cjk_terms)
-        if incomplete:
-            format_warnings.append("untranslated_or_missing_text")
-
-        # Only cache clean translations without lingering script leakage
-        if final_text and last_provider_used and not remaining_leaks and not incomplete and not lost_numbers:
-            await self.cache.set(
-                cache_key,
-                CachedTranslation(
-                    translated_text=final_text,
-                    provider_used=last_provider_used,
-                    model_used=last_model_used,
-                    detected_lang=detected_lang,
-                    input_tokens=total_input_tokens,
-                    output_tokens=total_output_tokens,
-                    format_warnings=format_warnings,
-                ),
-            )
-
-        latency_ms = round((time.perf_counter() - start) * 1000, 2)
-        self.metrics.record_success(
             provider_used=last_provider_used,
-            detected_lang=detected_lang,
-            cache_hit=False,
+            model_used=last_model_used,
+            input_tokens=total_input_tokens,
+            output_tokens=total_output_tokens,
+        )
+
+        latency_ms = _elapsed_ms(start)
+        self._record_success(
+            job,
+            last_provider_used,
             fallback_triggered=fallback_triggered_any,
-            is_private=decision.is_private,
-            pii_detected=decision.pii_scan.has_pii,
             input_tokens=total_input_tokens,
             output_tokens=total_output_tokens,
         )
         log_translation_event(
             "translation_completed",
-            request_id=request_id,
+            **job.log_fields(),
             provider_used=last_provider_used,
-            detected_lang=detected_lang,
-            actual_detected_lang=actual_lang,
-            lang_mismatch=lang_mismatch,
-            routing_reason=decision.reason,
-            privacy_level=decision.privacy_level,
-            pii_types_detected=list(decision.pii_scan.pii_types),
             cache_hit=False,
             latency_ms=latency_ms,
             input_tokens=total_input_tokens,
@@ -761,172 +733,130 @@ class TranslationService:
             chunk_count=len(chunks),
             format_warnings_count=len(format_warnings),
         )
-
         return TranslateResponse(
-            request_id=request_id,
+            **job.reply_fields(),
             translated_text=self._finalize_text(final_text, request),
-            source_lang_requested=request.source_lang,
-            detected_lang=detected_lang,
-            actual_detected_lang=actual_lang,
-            lang_mismatch=lang_mismatch,
-            target_lang=request.target_lang,
             provider_used=last_provider_used,
             model_used=last_model_used,
-            routing_reason=decision.reason,
-            privacy_level=decision.privacy_level,
-            pii_detected=decision.pii_scan.has_pii,
-            pii_types=list(decision.pii_scan.pii_types),
             cache_hit=False,
             fallback_triggered=fallback_triggered_any,
             fallback_from=fallback_from,
             chunk_count=len(chunks),
             cjk_leakage_repaired=cjk_repaired_any,
-            glossary_terms_applied=glossary_match.matched_keys,
             format_warnings=format_warnings,
             latency_ms=latency_ms,
             input_tokens=total_input_tokens,
             output_tokens=total_output_tokens,
         )
 
-    async def translate_stream(self, request: TranslateRequest) -> AsyncIterator[str]:
-        """Yield SSE-formatted events (`meta`, `delta`, `chunk_done`, `done`, `error`)."""
-        request_id = f"req_{uuid.uuid4().hex[:12]}"
-        start = time.perf_counter()
-
-        (
-            detected_lang,
-            actual_lang,
-            lang_mismatch,
-            effective_tone,
-            merged_glossary,
-            glossary_match,
-            decision,
-        ) = self._prepare_context(request)
-        if decision.is_private:
-            request = request.model_copy(
-                update={
-                    "internal_model": self.resolve_internal_model(
-                        request.internal_model, request.tone
-                    )
-                }
-            )
-
-        model_hint = (request.internal_model or "").strip() if decision.is_private else ""
-        cache_key = build_cache_key(
-            text=request.text,
-            source_lang=detected_lang,
-            target_lang=request.target_lang,
-            tone=effective_tone,
-            glossary_version=merged_glossary.version,
-            privacy_level=decision.privacy_level,
-            model_hint=model_hint,
+    async def _polish(
+        self,
+        translation: str,
+        base_request: ProviderRequest,
+        decision: RoutingDecision,
+        provider: TranslationProvider,
+        allowed_terms: list[str],
+    ) -> tuple[str, bool, int, int]:
+        """Dịch lại đoạn bị thiếu, sửa chữ nguồn còn sót; trả về `(bản dịch, đã sửa, token vào, token ra)`."""
+        translation, retry_in, retry_out = await self._maybe_retry_unfaithful(
+            cleaned_translation=translation,
+            base_request=base_request,
+            decision=decision,
+            provider=provider,
+            allowed_terms=allowed_terms,
         )
+        translation, repaired, repair_in, repair_out = await self._maybe_repair_cjk_leakage(
+            cleaned_translation=translation,
+            base_request=base_request,
+            decision=decision,
+            provider=provider,
+            allowed_cjk_terms=allowed_terms,
+        )
+        return translation, repaired, retry_in + repair_in, retry_out + repair_out
 
-        # Cache hit fast-path for SSE
-        if not request.skip_cache:
-            cached = await self.cache.get(cache_key)
-            if cached is not None:
-                latency_ms = round((time.perf_counter() - start) * 1000, 2)
-                yield _format_sse(
-                    "meta",
-                    {
-                        "request_id": request_id,
-                        "source_lang_requested": request.source_lang,
-                        "detected_lang": detected_lang,
-                        "actual_detected_lang": actual_lang,
-                        "lang_mismatch": lang_mismatch,
-                        "target_lang": request.target_lang,
-                        "provider_used": cached.provider_used,
-                        "model_used": cached.model_used,
-                        "routing_reason": decision.reason,
-                        "privacy_level": decision.privacy_level,
-                        "pii_detected": decision.pii_scan.has_pii,
-                        "pii_types": list(decision.pii_scan.pii_types),
-                        "cache_hit": True,
-                        "chunk_count": 1,
-                        "glossary_terms_applied": glossary_match.matched_keys,
-                    },
-                )
-                yield _format_sse("delta", {"chunk_index": 0, "text": self._finalize_text(cached.translated_text, request)})
-                yield _format_sse(
-                    "chunk_done",
-                    {
-                        "chunk_index": 0,
-                        "provider_used": cached.provider_used,
-                        "fallback_triggered": False,
-                    },
-                )
-                yield _format_sse(
-                    "done",
-                    {
-                        "request_id": request_id,
-                        "translated_text": self._finalize_text(cached.translated_text, request),
-                        "provider_used": cached.provider_used,
-                        "model_used": cached.model_used,
-                        "cache_hit": True,
-                        "fallback_triggered": False,
-                        "cjk_leakage_repaired": False,
-                        "format_warnings": list(cached.format_warnings or []),
-                        "latency_ms": latency_ms,
-                        "input_tokens": 0,
-                        "output_tokens": 0,
-                    },
-                )
-                self.metrics.record_success(
-                    provider_used=cached.provider_used,
-                    detected_lang=detected_lang,
-                    cache_hit=True,
-                    fallback_triggered=False,
-                    is_private=decision.is_private,
-                    pii_detected=decision.pii_scan.has_pii,
-                    input_tokens=0,
-                    output_tokens=0,
-                )
-                return
+    async def translate_stream(self, request: TranslateRequest) -> AsyncIterator[str]:
+        """Trả lần lượt các sự kiện SSE (`meta`, `delta`, `chunk_done`, `done`, `error`)."""
+        start = time.perf_counter()
+        job = self._prepare(request)
+        request, request_id, decision = job.request, job.request_id, job.decision
 
-        candidates = self.router.assert_safe_candidates(decision)
-        if not candidates:
-            self.metrics.record_error(is_private=decision.is_private)
-            yield _format_sse(
-                "error",
+        def _delta(index: int, text: str) -> str:
+            return _format_sse("delta", {"chunk_index": index, "text": text})
+
+        def _chunk_done(index: int, provider_used: str, fallback: bool = False, **extra: Any) -> str:
+            return _format_sse(
+                "chunk_done",
                 {
-                    "request_id": request_id,
-                    "code": "no_providers_available",
-                    "message": describe_failure(
-                        is_private=decision.is_private,
-                        causes=[],
-                        pii_types=decision.pii_scan.pii_types,
-                    ),
+                    "chunk_index": index,
+                    "provider_used": provider_used,
+                    "fallback_triggered": fallback,
+                    **extra,
                 },
             )
+
+        def _error(code: str, message: str) -> str:
+            return _format_sse(
+                "error", {"request_id": request_id, "code": code, "message": message}
+            )
+
+        # Đã có trong cache thì trả về ngay
+        cached = None if request.skip_cache else await self.cache.get(job.cache_key)
+        if cached is not None:
+            latency_ms = _elapsed_ms(start)
+            text = self._finalize_text(cached.translated_text, request)
+            yield _format_sse(
+                "meta",
+                {
+                    **job.reply_fields(),
+                    "provider_used": cached.provider_used,
+                    "model_used": cached.model_used,
+                    "cache_hit": True,
+                    "chunk_count": 1,
+                },
+            )
+            yield _delta(0, text)
+            yield _chunk_done(0, cached.provider_used)
+            yield _format_sse(
+                "done",
+                {
+                    "request_id": request_id,
+                    "translated_text": text,
+                    "provider_used": cached.provider_used,
+                    "model_used": cached.model_used,
+                    "cache_hit": True,
+                    "fallback_triggered": False,
+                    "cjk_leakage_repaired": False,
+                    "format_warnings": list(cached.format_warnings or []),
+                    "latency_ms": latency_ms,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                },
+            )
+            self._record_success(job, cached.provider_used, cache_hit=True)
+            return
+
+        try:
+            candidates = ProviderAttempts(self.router, decision).candidates
+        except AllProvidersFailedError as exc:
+            self.metrics.record_error(is_private=job.is_private)
+            yield _error("no_providers_available", exc.user_message)
             return
 
         chunks, leak_lang = self._plan_chunks(
-            request, detected_lang, is_private=decision.is_private
+            request, job.detected_lang, is_private=job.is_private
         )
-        allowed_cjk_terms = self._allowed_cjk_terms(merged_glossary)
+        allowed_cjk_terms = self._allowed_cjk_terms(job.glossary)
 
-        primary_model_name = self._resolve_active_model_name(
-            candidates[0], request.internal_model if decision.is_private else None
-        )
+        last_provider_used = candidates[0].name
+        last_model_used = self._resolve_active_model_name(candidates[0], job.preferred_model)
         yield _format_sse(
             "meta",
             {
-                "request_id": request_id,
-                "source_lang_requested": request.source_lang,
-                "detected_lang": detected_lang,
-                "actual_detected_lang": actual_lang,
-                "lang_mismatch": lang_mismatch,
-                "target_lang": request.target_lang,
-                "provider_used": candidates[0].name,
-                "model_used": primary_model_name,
-                "routing_reason": decision.reason,
-                "privacy_level": decision.privacy_level,
-                "pii_detected": decision.pii_scan.has_pii,
-                "pii_types": list(decision.pii_scan.pii_types),
+                **job.reply_fields(),
+                "provider_used": last_provider_used,
+                "model_used": last_model_used,
                 "cache_hit": False,
                 "chunk_count": len(chunks),
-                "glossary_terms_applied": glossary_match.matched_keys,
             },
         )
 
@@ -935,59 +865,23 @@ class TranslationService:
         total_out = 0
         fallback_triggered_any = False
         cjk_repaired_any = False
-        last_provider_used = candidates[0].name
-        last_model_used = primary_model_name
 
         for chunk in chunks:
             if chunk.separator:
                 assembled_chunks.append(chunk.separator)
-                yield _format_sse(
-                    "delta", {"chunk_index": chunk.index, "text": chunk.separator}
-                )
+                yield _delta(chunk.index, chunk.separator)
 
             if chunk.is_passthrough:
-                kept_text = (
-                    await self.translate_reference_titles(
-                        chunk.text, request, is_private=decision.is_private
-                    )
-                    if chunk.is_reference
-                    else chunk.text
-                )
+                kept_text = await self._kept_text(chunk, job)
                 assembled_chunks.append(kept_text)
-                yield _format_sse("delta", {"chunk_index": chunk.index, "text": kept_text})
-                yield _format_sse(
-                    "chunk_done",
-                    {
-                        "chunk_index": chunk.index,
-                        "provider_used": "passthrough",
-                        "fallback_triggered": False,
-                    },
-                )
+                yield _delta(chunk.index, kept_text)
+                yield _chunk_done(chunk.index, "passthrough")
                 continue
 
-            chunk_glossary = merged_glossary.filter_for_text(chunk.text)
-            strict_terms, strict_dnt = self._build_strict_glossary_payload(
-                chunk_glossary, request.do_not_translate
-            )
-            provider_req = ProviderRequest(
-                text=chunk.text,
-                source_lang=chunk.lang,
-                target_lang=request.target_lang,
-                tone=effective_tone,
-                glossary_section=chunk_glossary.format_prompt_section(),
-                previous_context=chunk.previous_context,
-                preferred_model=request.internal_model if decision.is_private else None,
-                strict_terms=strict_terms,
-                strict_dnt=strict_dnt,
-                metadata={"request_id": request_id, "chunk_index": str(chunk.index)},
-            )
-
+            provider_req = self._chunk_request(chunk, job)
             chunk_succeeded = False
-            causes: list[tuple[str, str]] = []
-            for idx, provider in enumerate(candidates):
-                if decision.is_private and not provider.is_internal:
-                    continue
-                breaker = self.router.get_breaker(provider.name)
+            attempts = ProviderAttempts(self.router, decision)
+            for provider in attempts:
                 buffer: list[str] = []
                 in_tok = 0
                 out_tok = 0
@@ -995,142 +889,67 @@ class TranslationService:
                     async for delta in provider.translate_stream(provider_req):
                         if delta.text:
                             buffer.append(delta.text)
-                            yield _format_sse(
-                                "delta", {"chunk_index": chunk.index, "text": delta.text}
-                            )
+                            yield _delta(chunk.index, delta.text)
                         in_tok = max(in_tok, delta.input_tokens)
                         out_tok = max(out_tok, delta.output_tokens)
-                    breaker.record_success()
-                    raw_chunk = "".join(buffer)
-                    cleaned_chunk = clean_translation_output(
-                        raw_chunk, source_text=chunk.text
+                    attempts.succeeded(provider)
+                    cleaned_chunk, repaired, extra_in, extra_out = await self._polish(
+                        clean_translation_output("".join(buffer), source_text=chunk.text),
+                        provider_req,
+                        decision,
+                        provider,
+                        allowed_cjk_terms,
                     )
-                    cleaned_chunk, retry_in, retry_out = await self._maybe_retry_unfaithful(
-                        cleaned_translation=cleaned_chunk,
-                        base_request=provider_req,
-                        decision=decision,
-                        provider=provider,
-                        allowed_terms=allowed_cjk_terms,
-                    )
-                    in_tok += retry_in
-                    out_tok += retry_out
-                    # Check & auto-repair CJK leakage seamlessly before finalizing
-                    cleaned_chunk, repaired, extra_in, extra_out = (
-                        await self._maybe_repair_cjk_leakage(
-                            chunk_text=chunk.text,
-                            cleaned_translation=cleaned_chunk,
-                            base_request=provider_req,
-                            decision=decision,
-                            provider=provider,
-                            allowed_cjk_terms=allowed_cjk_terms,
-                        )
-                    )
-                    if repaired:
-                        cjk_repaired_any = True
+                    cjk_repaired_any = cjk_repaired_any or repaired
                     assembled_chunks.append(cleaned_chunk)
                     total_in += in_tok + extra_in
                     total_out += out_tok + extra_out
                     last_provider_used = provider.name
                     last_model_used = self._resolve_active_model_name(
-                        provider,
-                        request.internal_model if decision.is_private else None,
+                        provider, job.preferred_model
                     )
-                    chunk_fallback = idx > 0
-                    if chunk_fallback:
-                        fallback_triggered_any = True
-                    yield _format_sse(
-                        "chunk_done",
-                        {
-                            "chunk_index": chunk.index,
-                            "provider_used": provider.name,
-                            "fallback_triggered": chunk_fallback,
-                            "cjk_repaired": repaired,
-                        },
+                    chunk_fallback = attempts.is_fallback(provider)
+                    fallback_triggered_any = fallback_triggered_any or chunk_fallback
+                    yield _chunk_done(
+                        chunk.index, provider.name, chunk_fallback, cjk_repaired=repaired
                     )
                     chunk_succeeded = True
                     break
                 except Exception as exc:
-                    breaker.record_failure()
-                    causes.append((provider.name, getattr(exc, "reason", "unknown")))
+                    attempts.failed(provider, exc)
                     if buffer:
                         break
-                    continue
 
             if not chunk_succeeded:
-                self.metrics.record_error(is_private=decision.is_private)
-                yield _format_sse(
-                    "error",
-                    {
-                        "request_id": request_id,
-                        "code": "translation_failed",
-                        "message": describe_failure(
-                            is_private=decision.is_private,
-                            causes=causes,
-                            pii_types=decision.pii_scan.pii_types,
-                        ),
-                    },
-                )
+                self.metrics.record_error(is_private=job.is_private)
+                yield _error("translation_failed", attempts.error().user_message)
                 return
 
         final_text = "".join(assembled_chunks)
-        format_warnings = check_format_integrity(request.text, final_text)
-        is_paper = is_academic(request.tone, request.target_lang)
-        lost_numbers = missing_numbers(request.text, final_text) if is_paper else []
-        if lost_numbers:
-            format_warnings.append(f"number_mismatch:{', '.join(lost_numbers[:8])}")
-        # Reference lists legitimately keep their original script
-        checked_text = (
-            "".join(part for is_ref, part in split_reference_sections(final_text) if not is_ref)
-            if is_paper
-            else final_text
-        )
-        remaining_leaks = find_leaked_source_segments(
-            checked_text,
-            source_lang=leak_lang,
-            target_lang=request.target_lang,
+        format_warnings = await self._check_and_cache(
+            job,
+            chunks,
+            final_text,
+            leak_lang=leak_lang,
             allowed_terms=allowed_cjk_terms,
-        )
-        if remaining_leaks:
-            format_warnings.append(f"cjk_leakage:{','.join(remaining_leaks[:5])}")
-        incomplete = self._is_incomplete(chunks, final_text, request, allowed_cjk_terms)
-        if incomplete:
-            format_warnings.append("untranslated_or_missing_text")
-
-        if final_text and not remaining_leaks and not incomplete and not lost_numbers:
-            await self.cache.set(
-                cache_key,
-                CachedTranslation(
-                    translated_text=final_text,
-                    provider_used=last_provider_used,
-                    model_used=last_model_used,
-                    detected_lang=detected_lang,
-                    input_tokens=total_in,
-                    output_tokens=total_out,
-                    format_warnings=format_warnings,
-                ),
-            )
-
-        latency_ms = round((time.perf_counter() - start) * 1000, 2)
-        self.metrics.record_success(
             provider_used=last_provider_used,
-            detected_lang=detected_lang,
-            cache_hit=False,
+            model_used=last_model_used,
+            input_tokens=total_in,
+            output_tokens=total_out,
+        )
+
+        latency_ms = _elapsed_ms(start)
+        self._record_success(
+            job,
+            last_provider_used,
             fallback_triggered=fallback_triggered_any,
-            is_private=decision.is_private,
-            pii_detected=decision.pii_scan.has_pii,
             input_tokens=total_in,
             output_tokens=total_out,
         )
         log_translation_event(
             "translation_stream_completed",
-            request_id=request_id,
+            **job.log_fields(),
             provider_used=last_provider_used,
-            detected_lang=detected_lang,
-            actual_detected_lang=actual_lang,
-            lang_mismatch=lang_mismatch,
-            routing_reason=decision.reason,
-            privacy_level=decision.privacy_level,
-            pii_types_detected=list(decision.pii_scan.pii_types),
             cache_hit=False,
             latency_ms=latency_ms,
             input_tokens=total_in,

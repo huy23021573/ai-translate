@@ -1,5 +1,5 @@
-# Default glossary for Hybrid Translation Service (EN/CJK -> VI)
-# Loaded when GLOSSARY_PATH points here; merged with per-request glossary overrides.
+# Bảng thuật ngữ mặc định của dịch vụ dịch (EN/CJK -> VI)
+# Được đọc khi GLOSSARY_PATH trỏ tới file này; ghép thêm với thuật ngữ riêng của từng yêu cầu.
 
 version: "1.0.0"
 
@@ -23,7 +23,7 @@ do_not_translate:
   - SSE
 
 terms:
-  # English IT & Engineering (priority)
+  # Tiếng Anh ngành CNTT và kỹ thuật (ưu tiên)
   "deployment pipeline": "luồng triển khai"
   "CI/CD pipeline": "quy trình CI/CD"
   "pull request": "yêu cầu gộp mã (PR)"
@@ -42,17 +42,17 @@ terms:
   "stakeholder": "bên liên quan"
   "circle back": "quay lại trao đổi sau"
 
-  # Japanese
+  # Tiếng Nhật
   "お疲れ様でした": "Hôm nay vất vả rồi"
   "仕様書": "tài liệu đặc tả"
   "本番環境": "môi trường vận hành chính thức (production)"
 
-  # Korean
+  # Tiếng Hàn
   "배포": "triển khai"
   "회의록": "biên bản cuộc họp"
   "담당자": "người phụ trách"
 
-  # Chinese (Simplified & Traditional)
+  # Tiếng Trung (giản thể và phồn thể)
   "部署": "triển khai"
   "接口": "giao diện lập trình (API)"
   "資料庫": "cơ sở dữ liệu"

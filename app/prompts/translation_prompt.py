@@ -1,8 +1,8 @@
-"""Bidirectional LLM translation prompt template with anti-injection delimiters.
+"""Mẫu prompt dịch hai chiều, có dấu phân cách chống chèn lệnh.
 
-Supports:
-- Forward: `en / ja / ko / zh-CN / zh-TW -> vi`
-- Reverse: `vi -> en / ja / ko / zh-CN / zh-TW` (and any supported language pair)
+Hỗ trợ:
+- Chiều xuôi: `en / ja / ko / zh-CN / zh-TW -> vi`
+- Chiều ngược: `vi -> en / ja / ko / zh-CN / zh-TW` (và mọi cặp ngôn ngữ được hỗ trợ)
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ LANG_LABELS: dict[str, str] = {
     "zh-TW": "Tiếng Trung Phồn thể (Traditional Chinese)",
 }
 
-# Google TranslateGemma official single-turn prompt language names & BCP-47 codes
+# Tên ngôn ngữ và mã BCP-47 trong prompt chính thức của Google TranslateGemma
 TRANSLATEGEMMA_LANG_SPECS: dict[str, tuple[str, str]] = {
     "vi": ("Vietnamese", "vi"),
     "en": ("English", "en"),
@@ -32,7 +32,7 @@ TRANSLATEGEMMA_LANG_SPECS: dict[str, tuple[str, str]] = {
 
 
 def is_translategemma_model(model_name: str | None) -> bool:
-    """Return True if `model_name` refers to a Google TranslateGemma model variant."""
+    """True nếu `model_name` là một phiên bản của Google TranslateGemma."""
     return "translategemma" in (model_name or "").strip().lower()
 
 SOURCE_TO_VI_RULES: dict[str, str] = {
@@ -212,10 +212,10 @@ def build_translategemma_prompt(
     source_lang: str,
     target_lang: str = "vi",
 ) -> str:
-    """Build Google's exact official TranslateGemma single-turn user prompt.
+    """Tạo đúng prompt một lượt chính thức của Google cho TranslateGemma.
 
-    TranslateGemma expects NO system message and requires two blank lines (`\\n\\n\\n`)
-    immediately before the source text payload.
+    TranslateGemma KHÔNG nhận system message và cần hai dòng trống (`\\n\\n\\n`)
+    ngay trước văn bản gốc.
     """
     src_name, src_code = TRANSLATEGEMMA_LANG_SPECS.get(
         source_lang, (source_lang, source_lang)

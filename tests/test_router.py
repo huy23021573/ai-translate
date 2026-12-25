@@ -1,4 +1,4 @@
-"""Critical tests for 2-mode TranslationRouter (Public vs Internal + Privacy Firewall)."""
+"""Test quan trọng cho TranslationRouter 2 chế độ (Public / Internal + chặn lộ dữ liệu)."""
 
 from __future__ import annotations
 

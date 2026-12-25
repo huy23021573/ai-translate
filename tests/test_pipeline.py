@@ -1,4 +1,4 @@
-"""End-to-end tests for 2-mode TranslationService (privacy leak guard, cache, fallback, SSE, logs)."""
+"""Test toàn trình cho TranslationService 2 chế độ (chống lộ dữ liệu, cache, dự phòng, SSE, nhật ký)."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from tests.fakes import FakeProvider
 
 
 class _FlakyCJKLeakProvider(FakeProvider):
-    """Returns a translation with leaked Chinese characters on call 1, then clean Vietnamese on retry."""
+    """Lần gọi 1 trả bản dịch còn sót chữ Hán, lần dịch lại trả tiếng Việt sạch."""
 
     def __init__(self) -> None:
         super().__init__(name="internal_llm", kind="internal_llm", is_internal=True)
@@ -111,7 +111,7 @@ class TestTranslationPipeline(unittest.IsolatedAsyncioTestCase):
                 )
             )
         self.assertTrue(ctx.exception.is_private)
-        # Critical security assertion: ZERO outbound calls to public_llm
+        # Điều kiện bảo mật quan trọng: KHÔNG có lần gọi nào tới public_llm
         self.assertEqual(len(providers["public_llm"].calls), 0)
         self.assertEqual(len(providers["internal_llm"].calls), 1)
 
@@ -150,7 +150,7 @@ class TestTranslationPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(r2.cache_hit)
         self.assertEqual(len(providers["public_llm"].calls), 1)
 
-        # Same text in internal mode MUST NOT hit the public cache entry
+        # Cùng văn bản ở chế độ internal KHÔNG được dùng cache của chế độ public
         r_priv = await service.translate(
             TranslateRequest(text="Good morning!", mode="internal")
         )
@@ -248,7 +248,7 @@ class TestTranslationPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertIn("gốc cây lớn", resp.translated_text)
         self.assertEqual(len(flaky.calls), 2)
         self.assertIn("棵大树", flaky.calls[1].retry_note or "")
-        # Privacy firewall preserved even on retry
+        # Khi dịch lại vẫn phải chặn lộ dữ liệu
         self.assertEqual(len(providers["public_llm"].calls), 0)
 
     async def test_cjk_leakage_repaired_in_sse_stream_done_event(self) -> None:

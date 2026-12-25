@@ -73,7 +73,7 @@ html, body {
   gap: 14px;
 }
 
-/* Topbar */
+/* Thanh trên cùng */
 .topbar {
   display: flex;
   align-items: center;
@@ -120,7 +120,7 @@ html, body {
   gap: 8px;
 }
 
-/* Buttons & Chips */
+/* Nút bấm và nhãn */
 .pill-btn, .secondary-btn, .mini-btn, .icon-btn, .primary-btn {
   font-family: inherit;
   cursor: pointer;
@@ -249,7 +249,7 @@ html, body {
   color: var(--text-muted);
 }
 
-/* Workspace & Toolbar */
+/* Khu vực làm việc và thanh công cụ */
 .workspace {
   display: flex;
   flex-direction: column;
@@ -437,7 +437,7 @@ html, body {
   box-shadow: var(--shadow);
 }
 
-/* Compact Glossary Panel */
+/* Bảng thuật ngữ thu gọn */
 .glossary-panel {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -494,7 +494,7 @@ html, body {
   font-size: 0.82rem;
 }
 
-/* Internal Mode Styling */
+/* Kiểu của chế độ nội bộ */
 .internal-ribbon {
   padding: 8px 14px;
   border-radius: var(--radius-sm);
@@ -516,7 +516,7 @@ html, body {
   background: #6d28d9;
 }
 
-/* Two-pane workspace */
+/* Khu vực làm việc hai khung */
 .panes {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -601,7 +601,7 @@ html, body {
   gap: 8px;
 }
 
-/* Output Pane */
+/* Khung kết quả */
 .alert-stack {
   display: flex;
   flex-direction: column;
@@ -731,7 +731,7 @@ html, body {
   font-weight: 500;
 }
 
-/* Document Translation Workspace */
+/* Khu vực dịch tài liệu */
 .doc-workspace {
   display: flex;
   justify-content: center;
@@ -889,30 +889,6 @@ html, body {
   background: var(--private);
 }
 
-.doc-result-box {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-  flex-wrap: wrap;
-  padding: 14px 16px;
-  border-radius: var(--radius-sm);
-  background: var(--success-soft);
-  border: 1px solid rgba(5, 150, 105, 0.35);
-}
-
-.doc-result-title {
-  font-weight: 700;
-  font-size: 0.92rem;
-  color: var(--success);
-}
-
-.doc-result-meta {
-  font-size: 0.8rem;
-  color: var(--text-muted);
-  margin-top: 2px;
-}
-
 .download-link {
   text-decoration: none;
 }
@@ -923,7 +899,7 @@ html, body {
   gap: 10px;
 }
 
-/* Side-by-Side Document Comparison Workspace */
+/* Khu vực đối chiếu tài liệu song song */
 .doc-workspace {
   display: flex;
   flex-direction: column;
@@ -1032,11 +1008,12 @@ html, body {
   gap: 18px;
 }
 
-/* PDF Rendered Page Sheet + Interactive Hover Boxes */
+/* Trang PDF đã vẽ và các khung sáng lên khi rê chuột */
 .pdf-page-sheet {
   position: relative;
   width: 100%;
   max-width: 100%;
+  container-type: inline-size;
   background: #ffffff;
   border: 1px solid var(--border-strong);
   border-radius: 6px;
@@ -1062,8 +1039,26 @@ html, body {
   animation: page-wait-pulse 1.4s ease-in-out infinite;
 }
 
+/* Các khối đã dịch trên trang trống, cho đến khi trang hoàn chỉnh được vẽ */
+.pdf-page-draft {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  background: #ffffff;
+}
+
+.pdf-draft-text {
+  position: absolute;
+  color: #0f172a;
+  font-family: "Times New Roman", "Noto Serif", serif;
+  line-height: 1.2;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+/* Chưa dịch: ẩn đi nhưng vẫn giữ chỗ */
 .docx-block.seg-waiting {
-  opacity: 0.35;
+  visibility: hidden;
 }
 
 @keyframes page-wait-pulse {
@@ -1130,7 +1125,7 @@ html, body {
   border-color: rgba(124, 58, 237, 0.78);
 }
 
-/* Word (.docx) Structured Paper Preview */
+/* Xem trước file Word (.docx) dạng trang giấy */
 .docx-paper {
   width: 100%;
   max-width: 780px;
@@ -1254,7 +1249,7 @@ div.docx-li::before {
   }
 }
 
-/* History Drawer */
+/* Ngăn lịch sử */
 .drawer {
   position: fixed;
   top: 0;
@@ -1346,7 +1341,7 @@ div.docx-li::before {
   overflow: hidden;
 }
 
-/* Responsive */
+/* Màn hình nhỏ */
 @media (max-width: 960px) {
   .panes,
   .glossary-grid {

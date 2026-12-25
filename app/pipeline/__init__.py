@@ -1,1 +1,1 @@
-"""6-step hybrid translation pipeline components."""
+"""Các thành phần của quy trình dịch 6 bước."""

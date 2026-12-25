@@ -1,4 +1,4 @@
-"""API & internal data contracts for the 2-mode Hybrid Translation Service."""
+"""Kiểu dữ liệu của API và nội bộ cho dịch vụ dịch 2 chế độ."""
 
 from __future__ import annotations
 

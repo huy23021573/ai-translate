@@ -1,16 +1,16 @@
-"""Tests for source language detection including zh-CN vs zh-TW."""
+"""Test nhận diện ngôn ngữ nguồn, gồm cả zh-CN và zh-TW."""
 
 from __future__ import annotations
 
 import unittest
 
-from app.pipeline.lang_detect import detect_language, detect_language_with_mismatch
+from app.pipeline.lang_detect import detect_language, resolve_source_language
 
 
 class TestLangDetect(unittest.TestCase):
     def test_english(self) -> None:
         self.assertEqual(detect_language("Please review this pull request."), "en")
-        # Single French loanword accent inside English must NOT be misclassified as Vietnamese
+        # Một từ mượn tiếng Pháp có dấu trong câu tiếng Anh KHÔNG được nhận nhầm là tiếng Việt
         self.assertEqual(detect_language("Let's meet at the café tomorrow morning."), "en")
 
     def test_vietnamese(self) -> None:
@@ -38,22 +38,22 @@ class TestLangDetect(unittest.TestCase):
         self.assertEqual(detect_language(text), "ja")
 
     def test_mismatch_detection_when_user_picks_wrong_language(self) -> None:
-        effective, actual, mismatch = detect_language_with_mismatch(
+        effective, actual, mismatch = resolve_source_language(
             "お疲れ様でした。明日の会議よろしくお願いします。", source_lang="zh-CN"
         )
-        self.assertEqual(effective, "zh-CN")
+        self.assertEqual(effective, "ja")
         self.assertEqual(actual, "ja")
         self.assertTrue(mismatch)
 
     def test_no_mismatch_in_auto_mode_or_neutral_chinese(self) -> None:
-        _, actual_auto, mismatch_auto = detect_language_with_mismatch(
+        _, actual_auto, mismatch_auto = resolve_source_language(
             "お疲れ様でした。", source_lang="auto"
         )
         self.assertEqual(actual_auto, "ja")
         self.assertFalse(mismatch_auto)
 
-        # Neutral Chinese characters with no Simplified/Traditional exclusive chars
-        effective_tw, actual_tw, mismatch_tw = detect_language_with_mismatch(
+        # Chữ Hán trung tính, không có chữ riêng của giản thể hay phồn thể
+        effective_tw, actual_tw, mismatch_tw = resolve_source_language(
             "你好，我是小明。", source_lang="zh-TW"
         )
         self.assertEqual(effective_tw, "zh-TW")

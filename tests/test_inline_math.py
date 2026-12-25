@@ -1,4 +1,4 @@
-"""Inline formulas: kept out of translation, drawn with real sub/superscripts, never overlapping."""
+"""Công thức trong câu: không bị dịch, vẽ đúng chỉ số trên/dưới, không bao giờ đè nhau."""
 
 from __future__ import annotations
 
@@ -71,7 +71,7 @@ def test_accent_not_equal_and_full_stop() -> None:
 
 
 def test_stacked_scripts_split_by_extraction_are_rejoined() -> None:
-    """`τ*_c` makes extraction emit overlapping pieces of one visual line."""
+    """`τ*_c` khiến các mảnh của cùng một dòng bị lấy ra chồng lên nhau."""
     base = {"size": 10.0, "bold": False, "italic": False, "cat": "serif", "color": 0,
             "cell_idx": None, "region_id": None}
     pieces = [

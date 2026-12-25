@@ -1,4 +1,4 @@
-"""Glossary loading, smart term filtering (to save tokens), and cache versioning."""
+"""Đọc bảng thuật ngữ, lọc từ cần dùng (tiết kiệm token) và tạo phiên bản cho cache."""
 
 from __future__ import annotations
 
@@ -22,8 +22,8 @@ def _term_in_text(term: str, text: str) -> bool:
         return False
     if _contains_cjk(term):
         return term in text
-    # Use word-boundary matching for Latin/English terms so e.g. 'main'
-    # does NOT match inside 'domain' or 'maintain'.
+    # Với từ Latin/tiếng Anh, khớp theo ranh giới từ để 'main'
+    # KHÔNG khớp bên trong 'domain' hay 'maintain'.
     escaped = re.escape(term)
     pattern = rf"(?<![A-Za-z0-9_]){escaped}(?![A-Za-z0-9_])"
     return bool(re.search(pattern, text, flags=re.IGNORECASE))
@@ -43,7 +43,7 @@ class GlossaryMatch:
         return list(self.terms.keys()) + list(self.do_not_translate)
 
     def format_prompt_section(self) -> str:
-        """Render matched glossary rules cleanly for injection into the System Prompt."""
+        """Viết các thuật ngữ khớp được thành đoạn để chèn vào system prompt."""
         if not self.has_matches:
             return ""
         lines = ["TỪ ĐIỂN THUẬT NGỮ BẮT BUỘC (GLOSSARY):"]
@@ -61,7 +61,7 @@ class Glossary:
     version: str = "empty"
 
     @classmethod
-    def from_file(cls, path: str | Path) -> "Glossary":
+    def from_file(cls, path: str | Path) -> Glossary:
         file_path = Path(path)
         if not file_path.exists():
             return cls()
@@ -86,8 +86,8 @@ class Glossary:
         *,
         extra_terms: dict[str, str] | None = None,
         extra_dnt: list[str] | None = None,
-    ) -> "Glossary":
-        """Return a new Glossary merging base entries with per-request overrides."""
+    ) -> Glossary:
+        """Trả về Glossary mới, ghép bảng gốc với thuật ngữ riêng của yêu cầu."""
         merged_terms = dict(self.terms)
         if extra_terms:
             for k, v in extra_terms.items():
@@ -108,7 +108,7 @@ class Glossary:
         return Glossary(terms=merged_terms, do_not_translate=merged_dnt, version=version)
 
     def filter_for_text(self, text: str) -> GlossaryMatch:
-        """Return ONLY glossary terms and DNT entries that actually appear in `text`."""
+        """CHỈ trả về các thuật ngữ và từ không dịch thật sự có trong `text`."""
         matched_terms = {
             src: tgt for src, tgt in self.terms.items() if _term_in_text(src, text)
         }
@@ -119,7 +119,7 @@ class Glossary:
 
 
 def compute_glossary_version(terms: dict[str, str], do_not_translate: list[str]) -> str:
-    """Deterministic short hash of glossary contents for Translation Memory keying."""
+    """Mã băm ngắn của bảng thuật ngữ, luôn giống nhau, dùng làm khóa bộ nhớ dịch."""
     canonical = json.dumps(
         {
             "terms": dict(sorted(terms.items(), key=lambda kv: kv[0].lower())),
@@ -135,8 +135,8 @@ _PROTECTED_SKIP_SPAN_RE = re.compile(
     r"```[\s\S]*?```|`[^`\n]+`|https?://\S+",
     re.MULTILINE,
 )
-# Common lowercase English words in default DNT (intended for git branch names like `main`)
-# that should NOT be blindly masked inside ordinary prose unless user explicitly requested them.
+# Từ tiếng Anh viết thường trong danh sách không dịch mặc định (vốn dành cho tên nhánh git như `main`),
+# KHÔNG được che trong câu văn thường, trừ khi người dùng yêu cầu rõ.
 _AMBIGUOUS_DEFAULT_DNT = {"main", "master"}
 
 
@@ -146,16 +146,15 @@ def protect_terms_for_mt(
     terms: dict[str, str] | None = None,
     do_not_translate: list[str] | None = None,
 ) -> tuple[str, dict[str, str]]:
-    """Mask glossary & DNT terms with neutral serial tokens (`ZXK00Q`) for dedicated MT models.
+    """Che thuật ngữ và từ không dịch bằng mã trung tính (`ZXK00Q`) cho model chuyên dịch.
 
-    Dedicated translation models like `TranslateGemma` use a rigid prompt template without a
-    free-form dictionary slot; masking matched domain terms and restoring them post-translation
-    enforces 100% terminology accuracy without polluting the prompt.
+    Model chuyên dịch như `TranslateGemma` dùng khuôn prompt cứng, không có chỗ đưa bảng thuật ngữ.
+    Che thuật ngữ rồi trả lại sau khi dịch giúp dùng đúng 100% thuật ngữ mà prompt vẫn sạch.
     """
     if not text or (not terms and not do_not_translate):
         return text, {}
 
-    # Collect `(source_term, replacement_target, is_dnt)` sorted longest-first
+    # Gom `(từ gốc, từ thay thế, có phải từ không dịch)`, từ dài xếp trước
     candidates: list[tuple[str, str, bool]] = []
     seen_lower: set[str] = set()
 
@@ -177,7 +176,7 @@ def protect_terms_for_mt(
 
     candidates.sort(key=lambda item: len(item[0]), reverse=True)
 
-    # Split text into untouched spans (code blocks / inline code / URLs) vs normal text spans
+    # Tách phần không được đụng (khối code / code trong câu / URL) và phần chữ thường
     segments: list[tuple[bool, str]] = []
     last_end = 0
     for m in _PROTECTED_SKIP_SPAN_RE.finditer(text):
@@ -198,14 +197,16 @@ def protect_terms_for_mt(
             if _contains_cjk(src_term):
                 pat = re.compile(re.escape(src_term))
             else:
-                # For short all-uppercase acronyms (API, JWT, SQL), match case-sensitively
+                # Với từ viết tắt ngắn toàn chữ hoa (API, JWT, SQL), phân biệt chữ hoa chữ thường
                 flags = 0 if (src_term.isupper() and len(src_term) <= 5) else re.IGNORECASE
                 pat = re.compile(
                     rf"(?<![A-Za-z0-9_]){re.escape(src_term)}(?![A-Za-z0-9_])",
                     flags=flags,
                 )
 
-            def _repl(match_obj: re.Match[str]) -> str:
+            def _repl(
+                match_obj: re.Match[str], is_dnt: bool = is_dnt, target_val: str = target_val
+            ) -> str:
                 nonlocal counter
                 tok = f"ZXK{counter:02d}Q"
                 counter += 1
@@ -223,12 +224,12 @@ def protect_terms_for_mt(
 
 
 def restore_protected_terms(translated_text: str, token_map: dict[str, str]) -> str:
-    """Restore `ZXK00Q` placeholders back to their exact target or Do-Not-Translate strings."""
+    """Đổi mã `ZXK00Q` về lại đúng thuật ngữ đích hoặc từ không dịch."""
     if not translated_text or not token_map:
         return translated_text
     out = translated_text
     for tok, replacement in token_map.items():
-        # Match `ZXK00Q` even if model altered case or inserted thin spaces around digits
+        # Vẫn khớp `ZXK00Q` dù model đổi chữ hoa/thường hoặc chèn khoảng trắng nhỏ quanh số
         num_part = tok[3:-1]
         flex_re = re.compile(rf"ZXK\s*{re.escape(num_part)}\s*Q", flags=re.IGNORECASE)
         out = flex_re.sub(lambda _m, r=replacement: r, out)
@@ -236,7 +237,7 @@ def restore_protected_terms(translated_text: str, token_map: dict[str, str]) -> 
 
 
 def filter_safe_default_dnt(dnt_list: list[str], explicit_user_dnt: list[str]) -> list[str]:
-    """Filter out ambiguous lowercase default words (like 'main') unless explicitly requested by user."""
+    """Bỏ các từ mặc định viết thường dễ nhầm (như 'main'), trừ khi người dùng yêu cầu rõ."""
     explicit_lower = {t.strip().lower() for t in explicit_user_dnt if t.strip()}
     return [
         t

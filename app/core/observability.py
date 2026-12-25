@@ -1,7 +1,7 @@
-"""Privacy-safe structured logging and lightweight in-memory metrics.
+"""Ghi nhật ký an toàn cho dữ liệu riêng tư và đếm số liệu trong bộ nhớ.
 
-IMPORTANT: Never log raw source text, translated text, API keys, or PII values.
-Only safe operational metadata is emitted.
+QUAN TRỌNG: không bao giờ ghi văn bản gốc, bản dịch, API key hay dữ liệu cá nhân.
+Chỉ ghi thông tin vận hành an toàn.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ LOGGER_NAME = "hybrid_translate"
 
 
 class JsonFormatter(logging.Formatter):
-    """Formats log records as single-line JSON without leaking text payloads."""
+    """Ghi mỗi dòng nhật ký thành một dòng JSON, không làm lộ nội dung văn bản."""
 
     def format(self, record: logging.LogRecord) -> str:
         payload: dict[str, Any] = {
@@ -43,9 +43,9 @@ def configure_logging(level: str = "INFO") -> logging.Logger:
 
 
 def log_translation_event(event: str, **metadata: Any) -> None:
-    """Emit a structured translation metadata log line.
+    """Ghi một dòng nhật ký về lần dịch.
 
-    Explicitly strips forbidden content keys in case a caller passes them by mistake.
+    Tự bỏ các trường chứa nội dung bị cấm, phòng khi nơi gọi truyền nhầm.
     """
     forbidden_keys = {
         "text",
@@ -63,7 +63,7 @@ def log_translation_event(event: str, **metadata: Any) -> None:
 
 
 class MetricsCollector:
-    """Thread-safe operational counters for `/v1/metrics`."""
+    """Bộ đếm số liệu cho `/v1/metrics`, dùng được từ nhiều luồng."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()

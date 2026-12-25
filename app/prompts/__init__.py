@@ -1,1 +1,1 @@
-"""Translation prompt templates."""
+"""Các mẫu prompt dịch."""

@@ -1,14 +1,14 @@
-"""Structure- and formatting-preserving Word (.docx / .doc) translator.
+"""Dịch file Word (.docx / .doc), giữ nguyên cấu trúc và định dạng.
 
-Preserves:
-- Document layout, margins, sections, page breaks, inline images/drawings (`w:drawing`/`w:pict`)
-- Paragraph styles (Headings, Lists/Bullets, alignment, spacing, indentation)
-- Inline run formatting (bold, italic, underline, font family, size, color, highlight)
-  via `<rN>...</rN>` span tagging with safe fallback
-- Tables (including nested tables and deduplicated merged cells)
-- Headers & footers (default, first-page, even-page)
-- Text boxes / shapes (`w:txbxContent`)
-- Legacy `.doc` (Word 97-2003) via automatic LibreOffice or Windows Word COM conversion when available
+Những gì được giữ:
+- Bố cục, lề, section, ngắt trang, hình trong dòng (`w:drawing`/`w:pict`)
+- Kiểu đoạn văn (tiêu đề, danh sách, căn lề, giãn dòng, thụt lề)
+- Kiểu chữ trong câu (đậm, nghiêng, gạch chân, font, cỡ, màu, tô nền)
+  nhờ thẻ `<rN>...</rN>`, có cách dự phòng an toàn
+- Bảng (kể cả bảng lồng nhau và ô gộp)
+- Đầu trang và chân trang (mặc định, trang đầu, trang chẵn)
+- Text box / khung hình (`w:txbxContent`)
+- File `.doc` cũ (Word 97-2003), tự chuyển bằng LibreOffice hoặc Word trên Windows nếu có
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +35,8 @@ from app.documents.batch_translator import (
     is_translatable_segment,
     merge_stats,
 )
-from app.models.schemas import SourceLang, TargetLang, TranslationMode
+from app.documents.inline_tags import BOLD_TAG_BASE
+from app.documents.options import TranslationOptions
 from app.pipeline.academic import resolve_document_tone
 
 _OLE_DOC_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
@@ -46,11 +47,11 @@ _CJK_RE = re.compile(r"[\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]")
 
 
 class DocumentFormatError(ValueError):
-    """Raised when an uploaded document is corrupted, unsupported, or scan-only."""
+    """Báo khi file tải lên bị hỏng, không được hỗ trợ hoặc không đọc được chữ."""
 
 
 def convert_legacy_doc_to_docx(doc_bytes: bytes) -> bytes:
-    """Convert legacy `.doc` (OLE binary) to `.docx` using LibreOffice or MS Word on Windows."""
+    """Chuyển file `.doc` cũ sang `.docx` bằng LibreOffice hoặc MS Word trên Windows."""
     if doc_bytes.startswith(_ZIP_MAGIC):
         return doc_bytes
 
@@ -60,7 +61,7 @@ def convert_legacy_doc_to_docx(doc_bytes: bytes) -> bytes:
         out_file = tmp_path / "input.docx"
         in_file.write_bytes(doc_bytes)
 
-        # 1. Try LibreOffice (`soffice`)
+        # 1. Thử LibreOffice (`soffice`)
         soffice = shutil.which("soffice")
         if not soffice and sys.platform == "win32":
             candidate = Path(r"C:\Program Files\LibreOffice\program\soffice.exe")
@@ -85,7 +86,7 @@ def convert_legacy_doc_to_docx(doc_bytes: bytes) -> bytes:
             if proc.returncode == 0 and out_file.exists():
                 return out_file.read_bytes()
 
-        # 2. On Windows, try installed Microsoft Word COM automation
+        # 2. Trên Windows, thử Microsoft Word đã cài
         if sys.platform == "win32":
             ps_script = (
                 "$ErrorActionPreference = 'Stop'; "
@@ -119,7 +120,7 @@ def convert_legacy_doc_to_docx(doc_bytes: bytes) -> bytes:
 
 
 def _run_has_non_text_payload(run_el: Any) -> bool:
-    """Return True if `<w:r>` embeds drawings, pictures, fields, or page breaks."""
+    """True nếu `<w:r>` chứa hình vẽ, ảnh, trường tự động hoặc ngắt trang."""
     for child in run_el:
         local = child.tag.rsplit("}", 1)[-1]
         if local in {"drawing", "pict", "object", "fldChar", "instrText", "ruby"}:
@@ -130,7 +131,7 @@ def _run_has_non_text_payload(run_el: Any) -> bool:
 
 
 def _paragraph_has_complex_fields(p_el: Any) -> bool:
-    """Skip automatic TOC / PAGE field-code paragraphs where overwriting breaks Word fields."""
+    """Bỏ qua đoạn mục lục / số trang tự động, vì ghi đè sẽ làm hỏng trường của Word."""
     for el in p_el.iter():
         local = el.tag.rsplit("}", 1)[-1]
         if local in {"fldSimple", "instrText"}:
@@ -138,12 +139,21 @@ def _paragraph_has_complex_fields(p_el: Any) -> bool:
     return False
 
 
+def _is_bold(run: Any) -> bool:
+    """Chữ đậm đặt trên chính run, hoặc do kiểu ký tự như `Strong` của Word."""
+    if run.bold is not None:
+        return bool(run.bold)
+    if run._r.style is None:
+        return False
+    return bool(run.style.font.bold)
+
+
 def _run_style_signature(run: Any) -> tuple[Any, ...]:
     font = run.font
     color_rgb = str(font.color.rgb) if (font.color and font.color.rgb) else None
     size_pt = int(font.size) if font.size else None
     return (
-        bool(run.bold),
+        _is_bold(run),
         bool(run.italic),
         bool(run.underline),
         font.name or "",
@@ -162,6 +172,48 @@ class _RunSpanGroup:
     rpr_xml: Any | None
     text: str
 
+    @property
+    def is_bold(self) -> bool:
+        return _is_bold(self.runs[0])
+
+
+def _style_of(run: Any) -> Any | None:
+    return copy.deepcopy(run._r.rPr) if run._r.rPr is not None else None
+
+
+def _merge_by_weight(groups: list[_RunSpanGroup]) -> list[_RunSpanGroup]:
+    """Gộp các nhóm kề nhau cùng đậm hoặc cùng thường, theo kiểu của nhóm dài nhất."""
+    merged: list[_RunSpanGroup] = []
+    bold: list[bool] = []
+    longest = 0
+    for group in groups:
+        if merged and bold[-1] == group.is_bold:
+            last = merged[-1]
+            if len(group.text) > longest:
+                last.rpr_xml, longest = group.rpr_xml, len(group.text)
+            last.runs.extend(group.runs)
+            last.text += group.text
+        else:
+            merged.append(_RunSpanGroup(list(group.runs), group.rpr_xml, group.text))
+            bold.append(group.is_bold)
+            longest = len(group.text)
+    return merged
+
+
+def _tab_part_groups(text_runs: list[Any]) -> list[_RunSpanGroup]:
+    """Mỗi phần chữ giữa các tab là một nhóm, theo kiểu của run dài nhất."""
+    parts: list[dict[int, int]] = [{}]
+    for number, run in enumerate(text_runs):
+        for k, piece in enumerate(run.text.split("\t")):
+            if k:
+                parts.append({})
+            parts[-1][number] = len(piece.strip())
+    groups: list[_RunSpanGroup] = []
+    for lengths in parts:
+        run = text_runs[max(lengths, key=lambda n: lengths[n])]
+        groups.append(_RunSpanGroup([run], _style_of(run), run.text))
+    return groups
+
 
 @dataclass(slots=True)
 class _ParagraphSlot:
@@ -170,14 +222,15 @@ class _ParagraphSlot:
     serialized_text: str
     uses_inline_tags: bool
     tab_parts: list[str] | None = None
+    tab_groups: list[_RunSpanGroup] | None = None
 
 
 def _extract_paragraph_slot(paragraph: Any) -> _ParagraphSlot | None:
-    """Analyze a `docx.text.paragraph.Paragraph` into translatable run groups.
+    """Chia một `docx.text.paragraph.Paragraph` thành các nhóm run cần dịch.
 
-    Only touches pure-text runs; runs with inline images/drawings are left untouched!
-    Preserves tab-separated columns (`\\t`) deterministically by splitting on `\\t` when present,
-    so tab-aligned pseudo-tables in Word never lose their tab stops!
+    Chỉ đụng đến run toàn chữ; run có hình trong dòng được để nguyên!
+    Các cột cách nhau bằng tab (`\\t`) được giữ bằng cách tách theo `\\t`,
+    nên "bảng" căn bằng tab trong Word không bao giờ mất điểm dừng tab!
     """
     p_el = paragraph._p
     if _paragraph_has_complex_fields(p_el):
@@ -196,14 +249,12 @@ def _extract_paragraph_slot(paragraph: Any) -> _ParagraphSlot | None:
     if not is_translatable_segment(combined_plain):
         return None
 
-    # If paragraph uses `\t` tab stops to align columns, preserve exact `\t` structure!
+    # Đoạn dùng `\t` để căn cột thì giữ đúng cấu trúc `\t`!
     if "\t" in combined_plain:
         groups = [
             _RunSpanGroup(
                 runs=text_runs,
-                rpr_xml=copy.deepcopy(text_runs[0]._r.rPr)
-                if text_runs[0]._r.rPr is not None
-                else None,
+                rpr_xml=_style_of(text_runs[0]),
                 text=combined_plain,
             )
         ]
@@ -213,28 +264,26 @@ def _extract_paragraph_slot(paragraph: Any) -> _ParagraphSlot | None:
             serialized_text=combined_plain,
             uses_inline_tags=False,
             tab_parts=combined_plain.split("\t"),
+            tab_groups=None if has_special_runs else _tab_part_groups(text_runs),
         )
 
-    # Coalesce adjacent text runs with identical visual formatting
+    # Gộp các run kề nhau có định dạng giống hệt nhau
     groups = []
     if not has_special_runs:
         for r in text_runs:
             if not r.text:
                 continue
             sig = _run_style_signature(r)
-            rpr_copy = copy.deepcopy(r._r.rPr) if r._r.rPr is not None else None
             if groups and _run_style_signature(groups[-1].runs[0]) == sig:
                 groups[-1].runs.append(r)
                 groups[-1].text += r.text
             else:
-                groups.append(_RunSpanGroup(runs=[r], rpr_xml=rpr_copy, text=r.text))
+                groups.append(_RunSpanGroup(runs=[r], rpr_xml=_style_of(r), text=r.text))
     else:
         groups.append(
             _RunSpanGroup(
                 runs=text_runs,
-                rpr_xml=copy.deepcopy(text_runs[0]._r.rPr)
-                if text_runs[0]._r.rPr is not None
-                else None,
+                rpr_xml=_style_of(text_runs[0]),
                 text=combined_plain,
             )
         )
@@ -242,10 +291,15 @@ def _extract_paragraph_slot(paragraph: Any) -> _ParagraphSlot | None:
     if not groups:
         return None
 
-    uses_inline_tags = len(groups) > 1 and len(groups) <= 8 and not has_special_runs
+    if len(groups) > 8:
+        # Quá nhiều thẻ làm model rối: chữ đậm quan trọng hơn font và màu
+        groups = _merge_by_weight(groups)
+    uses_inline_tags = 1 < len(groups) <= 16 and not has_special_runs
     if uses_inline_tags:
         serialized = "".join(
-            f"<r{idx}>{grp.text}</r{idx}>" for idx, grp in enumerate(groups)
+            f"<r{tag}>{grp.text}</r{tag}>"
+            for idx, grp in enumerate(groups)
+            for tag in [idx + BOLD_TAG_BASE if grp.is_bold else idx]
         )
     else:
         serialized = "".join(grp.text for grp in groups)
@@ -258,31 +312,52 @@ def _extract_paragraph_slot(paragraph: Any) -> _ParagraphSlot | None:
     )
 
 
+def _write_plain(runs: list[Any], text: str) -> None:
+    runs[0].text = text
+    for extra_run in runs[1:]:
+        extra_run.text = ""
+
+
+def _write_tab_parts(slot: _ParagraphSlot, runs: list[Any], parts: list[str]) -> None:
+    """Ghi từng phần chữ giữa các tab theo kiểu riêng, giữ tab đúng chỗ cũ."""
+    p_el = slot.paragraph._p
+    for run in runs:
+        if run._r.getparent() is p_el:
+            p_el.remove(run._r)
+    for k, (part, group) in enumerate(zip(parts, slot.tab_groups or [])):
+        new_run = slot.paragraph.add_run(("\t" if k else "") + part)
+        if group.rpr_xml is not None:
+            new_run._r.insert(0, copy.deepcopy(group.rpr_xml))
+
+
 def _apply_translated_slot(slot: _ParagraphSlot, translated: str) -> None:
-    """Write translated text back into `slot.paragraph` preserving run formatting."""
+    """Ghi bản dịch vào `slot.paragraph`, giữ định dạng của từng run."""
     if not slot.uses_inline_tags:
         clean_text = _ANY_RUN_TAG_RE.sub("", translated)
         all_runs = [r for grp in slot.groups for r in grp.runs]
         if not all_runs:
             return
-        all_runs[0].text = clean_text
-        for extra_run in all_runs[1:]:
-            extra_run.text = ""
+        parts = clean_text.split("\t")
+        if slot.tab_groups is not None and len(parts) == len(slot.tab_groups):
+            _write_tab_parts(slot, all_runs, parts)
+            return
+        _write_plain(all_runs, clean_text)
         return
 
-    # Parse `<rN>...</rN>` pieces (plus any untagged text outside tags)
+    # Đọc các phần `<rN>...</rN>` (và cả chữ nằm ngoài thẻ)
     pieces: list[tuple[int, str]] = []
     pos = 0
-    default_group_idx = max(
-        range(len(slot.groups)), key=lambda i: len(slot.groups[i].text)
-    )
+    # Chữ nằm ngoài thẻ là chữ thường, trừ khi model làm mất hết thẻ
+    regular = [i for i, grp in enumerate(slot.groups) if not grp.is_bold]
+    candidates = regular if regular and _RUN_TAG_TOKEN_RE.search(translated) else range(len(slot.groups))
+    default_group_idx = max(candidates, key=lambda i: len(slot.groups[i].text))
 
     for match in _RUN_TAG_TOKEN_RE.finditer(translated):
         if match.start() > pos:
             outside = _ANY_RUN_TAG_RE.sub("", translated[pos : match.start()])
             if outside:
                 pieces.append((default_group_idx, outside))
-        grp_idx = int(match.group(1))
+        grp_idx = int(match.group(1)) % BOLD_TAG_BASE
         if grp_idx >= len(slot.groups):
             grp_idx = default_group_idx
         inner = _ANY_RUN_TAG_RE.sub("", match.group(2))
@@ -296,15 +371,13 @@ def _apply_translated_slot(slot: _ParagraphSlot, translated: str) -> None:
             pieces.append((default_group_idx, tail))
 
     if not pieces:
-        # Fallback if model stripped all tags
+        # Dự phòng khi model bỏ hết thẻ
         clean_text = _ANY_RUN_TAG_RE.sub("", translated)
         all_runs = [r for grp in slot.groups for r in grp.runs]
-        all_runs[0].text = clean_text
-        for extra_run in all_runs[1:]:
-            extra_run.text = ""
+        _write_plain(all_runs, clean_text)
         return
 
-    # Rebuild pure-text runs cleanly in paragraph order with cloned `<w:rPr>` styles
+    # Tạo lại các run chữ theo thứ tự, chép lại kiểu `<w:rPr>`
     p_el = slot.paragraph._p
     for grp in slot.groups:
         for r in grp.runs:
@@ -320,8 +393,19 @@ def _apply_translated_slot(slot: _ParagraphSlot, translated: str) -> None:
             new_run._r.insert(0, copy.deepcopy(template_rpr))
 
 
+def _preview_html(slot: _ParagraphSlot, segments: list[str]) -> str:
+    """Vẽ đoạn đã dịch từ một bản sao, để đoạn thật chỉ bị ghi một lần."""
+    from docx.text.paragraph import Paragraph
+
+    draft = Paragraph(copy.deepcopy(slot.paragraph._p), slot.paragraph._parent)
+    draft_slot = _extract_paragraph_slot(draft)
+    if draft_slot is not None:
+        _apply_translated_slot(draft_slot, "\t".join(segments))
+    return _paragraph_to_safe_html(draft)
+
+
 def _collect_all_paragraphs(doc: Any) -> list[Any]:
-    """Collect every unique Paragraph across body, nested tables, headers/footers, and textboxes."""
+    """Gom mọi đoạn văn trong thân bài, bảng lồng nhau, đầu/chân trang và text box, không trùng."""
     from docx.text.paragraph import Paragraph
 
     collected: list[Any] = []
@@ -344,18 +428,18 @@ def _collect_all_paragraphs(doc: Any) -> list[Any]:
                 for nested in cell.tables:
                     _walk_table(nested)
 
-    # 1. Body paragraphs & tables
+    # 1. Đoạn văn và bảng trong thân bài
     for p in doc.paragraphs:
         _add_paragraph(p)
     for t in doc.tables:
         _walk_table(t)
 
-    # 2. Text boxes / Word shapes inside body (`w:txbxContent // w:p`)
+    # 2. Text box / khung hình trong thân bài (`w:txbxContent // w:p`)
     for p_el in doc.element.body.iter():
         if p_el.tag.rsplit("}", 1)[-1] == "p" and p_el not in seen_p_elements:
             _add_paragraph(Paragraph(p_el, doc))
 
-    # 3. Section headers & footers
+    # 3. Đầu trang và chân trang của từng section
     seen_parts: set[Any] = set()
     for section in doc.sections:
         parts = [
@@ -381,7 +465,7 @@ def _collect_all_paragraphs(doc: Any) -> list[Any]:
 
 
 def _paragraph_to_safe_html(paragraph: Any) -> str:
-    """Render a `docx` Paragraph into safe, escaped rich HTML (bold, italic, underline, RGB color, tabs)."""
+    """Đổi một đoạn `docx` thành HTML an toàn (đậm, nghiêng, gạch chân, màu RGB, tab)."""
     parts: list[str] = []
     for run in paragraph.runs:
         txt = run.text or ""
@@ -398,7 +482,7 @@ def _paragraph_to_safe_html(paragraph: Any) -> str:
             piece = f"<u>{piece}</u>"
         if run.italic:
             piece = f"<em>{piece}</em>"
-        if run.bold:
+        if _is_bold(run):
             piece = f"<strong>{piece}</strong>"
         parts.append(piece)
     return "".join(parts) or html.escape(paragraph.text or "").replace(
@@ -407,7 +491,7 @@ def _paragraph_to_safe_html(paragraph: Any) -> str:
 
 
 def _resolve_paragraph_alignment(paragraph: Any) -> str:
-    """Resolve alignment directly from paragraph OR inherited style hierarchy."""
+    """Lấy căn lề từ chính đoạn văn HOẶC từ kiểu mà nó kế thừa."""
     align_val = paragraph.alignment
     if align_val is None and paragraph.paragraph_format is not None:
         align_val = paragraph.paragraph_format.alignment
@@ -449,7 +533,7 @@ def _paragraph_tag_and_align(paragraph: Any) -> tuple[str, str]:
 
 
 def _extract_table_col_widths_pct(table: Any) -> list[float]:
-    """Compute proportional column widths (%) from `<w:tblGrid>` so preview columns don't collapse left."""
+    """Tính độ rộng cột (%) từ `<w:tblGrid>` để bản xem trước không bị dồn cột sang trái."""
     widths: list[float] = []
     try:
         tbl_grid = table._tbl.tblGrid
@@ -470,7 +554,7 @@ def _extract_table_col_widths_pct(table: Any) -> list[float]:
 
 
 def _extract_cell_bg_hex(cell: Any) -> str | None:
-    """Read `<w:shd w:fill="RRGGBB"/>` cell shading color if present."""
+    """Đọc màu nền ô từ `<w:shd w:fill="RRGGBB"/>` nếu có."""
     try:
         tc_pr = cell._tc.tcPr
         if tc_pr is None:
@@ -492,7 +576,7 @@ def _build_docx_visual_and_items(
     trans_doc: Any,
     slot_index_by_p_order: dict[int, int],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Build structured side-by-side layout JSON + flat segment comparison items from `(orig_doc, trans_doc)`."""
+    """Tạo JSON bố cục song song và danh sách đoạn đối chiếu từ `(orig_doc, trans_doc)`."""
     from docx.table import Table
     from docx.text.paragraph import Paragraph
 
@@ -551,7 +635,7 @@ def _build_docx_visual_and_items(
                 ocell = orow.cells[c_idx]
                 tcell = trow.cells[c_idx]
 
-                # Horizontal colspan within current row
+                # Số cột bị gộp ngang trong hàng hiện tại
                 colspan = 1
                 while (
                     c_idx + colspan < max_cols
@@ -561,7 +645,7 @@ def _build_docx_visual_and_items(
 
                 if ocell._tc not in seen_orig_tc:
                     seen_orig_tc.add(ocell._tc)
-                    # Compute vertical rowspan across subsequent rows so cells below don't shift left!
+                    # Tính số hàng bị gộp dọc, để các ô bên dưới không bị lệch sang trái!
                     rowspan = 1
                     while (
                         r_zero + rowspan < total_rows
@@ -605,11 +689,11 @@ def _build_docx_visual_and_items(
                         }
                     )
                 c_idx += colspan
-            # Even if all cells in a row are vertically spanned from above, keep an empty `<tr></tr>`
+            # Dù mọi ô trong hàng đều gộp từ trên xuống, vẫn giữ một `<tr></tr>` trống
             rows_out.append(row_cells)
         return {"type": "table", "col_widths": col_widths, "rows": rows_out}
 
-    # 1. Primary section header (if non-empty)
+    # 1. Đầu trang của section đầu tiên (nếu có chữ)
     if orig_doc.sections and trans_doc.sections:
         oh = orig_doc.sections[0].header
         th = trans_doc.sections[0].header
@@ -619,7 +703,7 @@ def _build_docx_visual_and_items(
                 if p_item is not None:
                     layout.append(p_item)
 
-    # 2. Document body children in exact reading order (paragraphs & tables interleaved!)
+    # 2. Nội dung thân bài theo đúng thứ tự đọc (đoạn văn xen kẽ bảng!)
     orig_children = [
         child
         for child in orig_doc.element.body
@@ -653,7 +737,7 @@ def _build_docx_visual_and_items(
             if t_item["rows"]:
                 layout.append(t_item)
 
-    # 3. Primary section footer (if non-empty)
+    # 3. Chân trang của section đầu tiên (nếu có chữ)
     if orig_doc.sections and trans_doc.sections:
         of = orig_doc.sections[0].footer
         tf = trans_doc.sections[0].footer
@@ -669,11 +753,11 @@ def _build_docx_visual_and_items(
 def _page_sized_parts(
     slices: list[tuple[int, int]], segments: list[str], *, page_chars: int = 2000
 ) -> list[tuple[int, int]]:
-    """Cut the paragraphs into `(first, last)` runs holding about one page of text."""
+    """Chia các đoạn văn thành những khoảng `(đầu, cuối)` dài chừng một trang."""
     parts: list[tuple[int, int]] = []
     first, size = 0, 0
     for index, (start, end) in enumerate(slices):
-        # A CJK character carries roughly as much as two Latin letters
+        # Một chữ CJK mang lượng thông tin bằng khoảng hai chữ Latin
         size += sum(len(s) + len(_CJK_RE.findall(s)) for s in segments[start:end])
         if size >= page_chars:
             parts.append((first, index))
@@ -688,25 +772,20 @@ async def translate_docx_bytes(
     *,
     filename: str,
     batch_translator: BatchSegmentTranslator,
-    source_lang: SourceLang = "auto",
-    target_lang: TargetLang = "vi",
-    mode: TranslationMode = "public",
-    internal_model: str | None = None,
-    tone: str | None = None,
-    is_confidential: bool = False,
-    glossary: dict[str, str] | None = None,
-    do_not_translate: list[str] | None = None,
+    options: TranslationOptions | None = None,
     progress_cb: ProgressCallback | None = None,
     on_layout: Callable[[list[dict[str, Any]]], None] | None = None,
     on_segments: Callable[[list[dict[str, Any]]], None] | None = None,
 ) -> tuple[bytes, str, BatchTranslationStats, list[dict[str, Any]], list[dict[str, Any]]]:
-    """Translate a `.docx` or `.doc` file preserving full structure and return preview + comparison data.
+    """Dịch file `.docx` hoặc `.doc`, giữ nguyên cấu trúc, trả về bản xem trước và dữ liệu đối chiếu.
 
-    Word files have no fixed pages, so the text goes through in parts of about one page:
-    `on_layout` gets the untranslated preview first, `on_segments` each translated part.
+    File Word không có trang cố định nên được dịch từng phần dài chừng một trang:
+    `on_layout` nhận bản xem trước chưa dịch, `on_segments` nhận từng đoạn đã dịch,
+    và nhận lại lần nữa nếu bản cuối có thay đổi.
     """
     from docx import Document
 
+    options = options or TranslationOptions()
     lower_name = filename.lower()
     if file_bytes.startswith(_OLE_DOC_MAGIC) or (
         lower_name.endswith(".doc") and not file_bytes.startswith(_ZIP_MAGIC)
@@ -737,8 +816,8 @@ async def translate_docx_bytes(
             "Không tìm thấy nội dung văn bản nào cần dịch trong file Word này."
         )
 
-    # Flatten segments for batch translation — splitting tab-separated lines on `\t`
-    # so `\t` tab stops in Word are 100% preserved and columns never collapse left!
+    # Trải các đoạn thành danh sách để dịch theo lô, dòng có tab được tách theo `\t`
+    # để giữ nguyên các điểm dừng tab trong Word và cột không bị dồn sang trái!
     source_segments: list[str] = []
     slot_segment_slices: list[tuple[int, int]] = []
     for s in slots:
@@ -750,9 +829,12 @@ async def translate_docx_bytes(
         slot_segment_slices.append((start_i, len(source_segments)))
 
     tone = resolve_document_tone(
-        tone, target_lang, [_ANY_RUN_TAG_RE.sub("", s) for s in source_segments]
+        options.tone,
+        options.target_lang,
+        [_ANY_RUN_TAG_RE.sub("", s) for s in source_segments],
     )
-    # Map sequential walkthrough order in `_build_docx_visual_and_items` to 1-indexed segment IDs
+    options = replace(options, tone=tone)
+    # Khớp thứ tự duyệt trong `_build_docx_visual_and_items` với số thứ tự đoạn (từ 1)
     from docx.table import Table
 
     walk_order_els: list[Any] = []
@@ -796,25 +878,37 @@ async def translate_docx_bytes(
 
     async def _progress(done: int, total: int, stage: str) -> None:
         if progress_cb is not None:
-            # Segments of the later parts are not deduplicated yet, so the total is an upper bound
+            # Các phần sau chưa lọc đoạn trùng, nên tổng này là mức cao nhất
             later = len(source_segments) - part_end
             result = progress_cb(done_before + done, done_before + total + later, stage)
             if asyncio.iscoroutine(result):
                 await result
 
+    slot_of_segment = [
+        index for index, (start, end) in enumerate(slot_segment_slices) for _ in range(start, end)
+    ]
+    ready: dict[int, str] = {}
+    previews: dict[int, str] = {}
+
+    def _show_paragraph(position: int, text: str) -> None:
+        # Được gọi khi đang dịch một phần: `part_start` là đoạn đầu tiên của phần đó
+        ready[part_start + position] = text
+        index = slot_of_segment[part_start + position]
+        texts = [ready.get(i) for i in range(*slot_segment_slices[index])]
+        if None in texts:
+            return  # Các cột khác của dòng có tab vẫn chưa dịch xong
+        preview = _preview_html(slots[index], texts)
+        if previews.get(index) != preview:
+            previews[index] = preview
+            on_segments([{"index": index + 1, "html": preview}])
+
     for first, last in _page_sized_parts(slot_segment_slices, plain_segments):
         part_start, part_end = slot_segment_slices[first][0], slot_segment_slices[last][1]
         translated_segments, part = await batch_translator.translate_segments(
             source_segments[part_start:part_end],
-            source_lang=source_lang,
-            target_lang=target_lang,
-            mode=mode,
-            internal_model=internal_model,
-            tone=tone,
-            is_confidential=is_confidential,
-            glossary=glossary,
-            do_not_translate=do_not_translate,
+            options=options,
             progress_cb=_progress,
+            segment_cb=_show_paragraph if on_segments is not None else None,
             context=context,
         )
         done_before += part.unique_segments
@@ -828,12 +922,12 @@ async def translate_docx_bytes(
             else:
                 _apply_translated_slot(slots[index], translated_segments[s_start])
         if on_segments is not None:
-            on_segments(
-                [
-                    {"index": n + 1, "html": _paragraph_to_safe_html(slot_paragraphs[n])}
-                    for n in range(first, last + 1)
-                ]
-            )
+            final = {n: _paragraph_to_safe_html(slot_paragraphs[n]) for n in range(first, last + 1)}
+            changed = [
+                {"index": n + 1, "html": text} for n, text in final.items() if previews.get(n) != text
+            ]
+            if changed:
+                on_segments(changed)
             await asyncio.sleep(0)
 
     docx_layout, comparison_items = _build_docx_visual_and_items(

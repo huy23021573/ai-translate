@@ -1,8 +1,7 @@
-"""PublicLLMProvider adapter for cloud LLM APIs (Gemini Flash / OpenAI / OpenAI-compat)."""
+"""Bộ kết nối API LLM trên mạng (Gemini Flash / OpenAI / kiểu OpenAI)."""
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import AsyncIterator
 
 import httpx
@@ -15,12 +14,13 @@ from app.providers.base import (
     ProviderResult,
     StreamDelta,
     TranslationProvider,
+    stream_mock_text,
 )
 from app.providers.openai_compat import openai_compat_complete, openai_compat_stream
 
 
 class PublicLLMProvider(TranslationProvider):
-    """Cloud LLM adapter. ALWAYS marked `is_internal = False`."""
+    """Bộ kết nối LLM trên mạng. LUÔN có `is_internal = False`."""
 
     name = "public_llm"
     kind = "public_llm"
@@ -92,17 +92,9 @@ class PublicLLMProvider(TranslationProvider):
 
         if self.backend == "mock":
             full = f"[VI-PUBLIC-LLM:{request.source_lang}] {request.text}"
-            parts = full.split(" ")
-            for idx, part in enumerate(parts):
-                piece = part if idx == 0 else f" {part}"
-                await asyncio.sleep(0)
-                yield StreamDelta(text=piece, done=False)
-            yield StreamDelta(
-                text="",
-                input_tokens=max(1, (len(system_prompt) + len(user_prompt)) // 4),
-                output_tokens=max(1, len(full) // 4),
-                done=True,
-            )
+            input_tokens = max(1, (len(system_prompt) + len(user_prompt)) // 4)
+            async for delta in stream_mock_text(full, input_tokens=input_tokens):
+                yield delta
             return
 
         self._validate_api_key()

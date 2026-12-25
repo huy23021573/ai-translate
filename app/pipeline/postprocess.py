@@ -1,4 +1,4 @@
-"""Post-processing cleanup, format integrity checks, and target-aware script leakage detection."""
+"""Làm sạch bản dịch, kiểm tra định dạng và phát hiện chữ gốc còn sót theo ngôn ngữ đích."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from collections.abc import Iterable
 
 from app.pipeline.chunker import extract_protected_fragments
 
-# Common unwanted AI preambles across Vietnamese, English, Japanese, Korean, and Chinese.
+# Lời mở đầu thừa mà AI hay viết, bằng tiếng Việt, Anh, Nhật, Hàn và Trung.
 _PREAMBLE_PATTERNS: list[re.Pattern[str]] = [
     re.compile(
         r"^(?:dưới\s+đây\s+là|đây\s+là|sau\s+đây\s+là)\s+bản\s+dịch(?:\s+tiếng\s+việt)?(?:\s+của\s+đoạn\s+văn(?:\s+bản)?)?\s*[:\-–]\s*",
@@ -31,7 +31,7 @@ _TAG_WRAP_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Any Chinese Han, Japanese Hiragana/Katakana, or Korean Hangul characters
+# Mọi chữ Hán, Hiragana/Katakana hoặc Hangul
 _CJK_LEAK_RE = re.compile(
     r"[\u3040-\u309F\u30A0-\u30FF\u31F0-\u31FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF]+"
 )
@@ -47,7 +47,7 @@ _KEPT_NAME_RE = re.compile(
 
 
 def clean_translation_output(translated: str, *, source_text: str) -> str:
-    """Strip reasoning `<think>` blocks, common AI preambles, leaked XML tags, and stray fences."""
+    """Bỏ khối suy nghĩ `<think>`, lời mở đầu của AI, thẻ XML bị lọt và dấu khối code thừa."""
     cleaned = _THINK_BLOCK_RE.sub("", translated).strip()
     if not cleaned:
         return ""
@@ -77,7 +77,7 @@ def clean_translation_output(translated: str, *, source_text: str) -> str:
 
 def _scrub_protected_and_allowed(text: str, allowed_terms: Iterable[str]) -> str:
     scrubbed = _CODE_AND_URL_RE.sub(" ", text)
-    # Names deliberately kept in the original script because their reading is unknown
+    # Tên riêng cố ý giữ chữ gốc vì không biết cách đọc
     scrubbed = _KEPT_NAME_RE.sub(" ", scrubbed)
     for term in sorted(
         {t.strip() for t in allowed_terms if t and t.strip()}, key=len, reverse=True
@@ -91,7 +91,7 @@ def find_leaked_cjk_segments(
     *,
     allowed_terms: Iterable[str] = (),
 ) -> list[str]:
-    """Return unique CJK substrings unexpectedly leaked into Latin-script output."""
+    """Trả về các cụm CJK còn sót trong bản dịch chữ Latin, không trùng nhau."""
     if not translated_text:
         return []
     scrubbed = _scrub_protected_and_allowed(translated_text, allowed_terms)
@@ -110,7 +110,7 @@ def find_leaked_vietnamese_words(
     *,
     allowed_terms: Iterable[str] = (),
 ) -> list[str]:
-    """Return unique Vietnamese-diacritic words leaked into non-Vietnamese output."""
+    """Trả về các từ có dấu tiếng Việt còn sót trong bản dịch sang ngôn ngữ khác, không trùng nhau."""
     if not translated_text:
         return []
     scrubbed = _scrub_protected_and_allowed(translated_text, allowed_terms)
@@ -131,10 +131,10 @@ def find_leaked_source_segments(
     target_lang: str,
     allowed_terms: Iterable[str] = (),
 ) -> list[str]:
-    """Target-aware leakage check.
+    """Kiểm tra chữ gốc còn sót theo ngôn ngữ đích.
 
-    - Translating into `vi` or `en` -> checks for leaked CJK segments.
-    - Translating from `vi` into non-`vi` (`en/ja/ko/zh-CN/zh-TW`) -> checks for leaked Vietnamese words.
+    - Dịch sang `vi` hoặc `en` -> tìm cụm CJK còn sót.
+    - Dịch từ `vi` sang ngôn ngữ khác (`en/ja/ko/zh-CN/zh-TW`) -> tìm từ tiếng Việt còn sót.
     """
     if not translated_text or source_lang == target_lang:
         return []
@@ -151,7 +151,7 @@ def find_leaked_source_segments(
 
 
 def build_leak_retry_note(leaked_segments: list[str], *, target_lang: str = "vi") -> str:
-    """Build targeted post-edit instruction for repairing leaked source words."""
+    """Viết lời dặn sửa đúng các từ gốc còn sót."""
     from app.prompts.translation_prompt import LANG_LABELS
 
     target_label = LANG_LABELS.get(target_lang, target_lang)
@@ -166,7 +166,7 @@ def build_leak_retry_note(leaked_segments: list[str], *, target_lang: str = "vi"
 def find_untranslated_lines(
     source_text: str, translated_text: str, *, allowed_terms: Iterable[str] = ()
 ) -> list[str]:
-    """Return source lines of ordinary prose that appear unchanged in the translation."""
+    """Trả về các dòng văn thường của bản gốc xuất hiện y nguyên trong bản dịch."""
     terms = list(allowed_terms)
     output_lines = {" ".join(ln.split()) for ln in translated_text.splitlines()}
     source_prose = re.sub(r"```[\s\S]*?```", " ", source_text)
@@ -176,14 +176,14 @@ def find_untranslated_lines(
         if not line or line not in output_lines:
             continue
         scrubbed = _scrub_protected_and_allowed(line, terms)
-        # Lowercase words separate prose from names, titles and product lists.
+        # Từ viết thường giúp phân biệt câu văn với tên riêng, tựa đề và danh sách sản phẩm.
         if len(re.findall(r"\b[^\W\d_A-Z][^\W\d_]+\b", scrubbed)) >= 4:
             unchanged.append(line)
     return unchanged
 
 
 def looks_truncated(source_text: str, translated_text: str, *, target_lang: str) -> bool:
-    """Detect output far too short to contain all of the source (safe for `vi`/`en` targets)."""
+    """Phát hiện bản dịch quá ngắn, không thể chứa đủ nội dung gốc (tin cậy với đích `vi`/`en`)."""
     source_len = len(source_text.strip())
     if target_lang not in {"vi", "en"} or source_len < 120:
         return False
@@ -195,7 +195,7 @@ _LATEX_RE = re.compile(r"\$[^$\n]*[\\_^][^$\n]*\$|\\(?:tau|in|theta|alpha|beta|h
 
 
 def has_broken_formulas(source_text: str, translated_text: str) -> bool:
-    """True when `{{...}}` tokens were lost or repeated, or LaTeX code was made up."""
+    """True khi mã `{{...}}` bị mất hoặc lặp lại, hoặc model tự bịa ra LaTeX."""
     if sorted(_VARIABLE_RE.findall(source_text)) != sorted(_VARIABLE_RE.findall(translated_text)):
         return True
     return bool(_LATEX_RE.search(translated_text)) and not _LATEX_RE.search(source_text)
@@ -214,15 +214,10 @@ def build_fidelity_retry_note(target_lang: str, lost_numbers: Iterable[str] = ()
     )
 
 
-# Backward-compatible alias
-def build_cjk_retry_note(leaked_segments: list[str]) -> str:
-    return build_leak_retry_note(leaked_segments, target_lang="vi")
-
-
 def replace_leaked_segment_cleanly(
     text: str, leaked: str, replacement: str, *, target_lang: str = "vi"
 ) -> str:
-    """Replace a leaked segment inside translated prose, fixing spaces and casing."""
+    """Thay cụm chữ còn sót trong câu đã dịch, chỉnh lại khoảng trắng và chữ hoa."""
     clean_repl = replacement.strip().strip("\"'.,;:。、")
     if not clean_repl:
         return text
@@ -257,7 +252,7 @@ def find_sentences_with_leaks(
     target_lang: str,
     allowed_terms: Iterable[str] = (),
 ) -> list[tuple[str, list[str]]]:
-    """Return `(sentence, leaked_segments)` for each sentence containing leaked source text."""
+    """Trả về `(câu, các_cụm_còn_sót)` cho mỗi câu còn chữ gốc."""
     raw_sentences = re.split(r"(?<=[.!?。！？\n])\s+|(?<=[。！？])(?=\S)", translated_text)
     results: list[tuple[str, list[str]]] = []
     seen: set[str] = set()
@@ -278,7 +273,7 @@ def find_sentences_with_leaks(
 
 
 def check_format_integrity(source_text: str, translated_text: str) -> list[str]:
-    """Verify code blocks, template variables, URLs, and HTML tags survived translation."""
+    """Kiểm tra khối code, biến mẫu, URL và thẻ HTML còn nguyên sau khi dịch."""
     warnings: list[str] = []
     source_fragments = extract_protected_fragments(source_text)
     if not source_fragments:

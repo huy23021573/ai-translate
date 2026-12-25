@@ -1,4 +1,4 @@
-"""Rules and deterministic checks for the "academic" tone (scientific papers into Vietnamese)."""
+"""Luật và các bước kiểm tra cho văn phong "học thuật" (dịch bài báo khoa học sang tiếng Việt)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ ACADEMIC_TONE = "academic"
 ACADEMIC_TONE_LABEL = (
     'Văn bản khoa học tiếng Việt, trang trọng, rõ ràng, dùng ngôi "chúng tôi" cho tác giả'
 )
-# Chunk size for hosted models: CJK paragraphs of a paper stay whole
+# Độ dài mỗi phần khi dùng model trên mạng: đoạn CJK của bài báo được giữ nguyên vẹn
 ACADEMIC_CJK_CHUNK_CHARS = 1200
 _GLOSSARY_PATH = Path(__file__).resolve().parents[2] / "config" / "academic_glossary.yaml"
 
@@ -41,7 +41,7 @@ _AFTER_REF_HEADING_RE = re.compile(
 _CJK_RE = re.compile(r"[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF]")
 _VI_RE = re.compile(r"[ăâđêôơưĂÂĐÊÔƠƯ\u1EA0-\u1EF9]")
 _NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)*")
-# Units that change the digits themselves when written in Vietnamese (3万 -> 30.000)
+# Đơn vị làm thay đổi chính con số khi viết bằng tiếng Việt (3万 -> 30.000)
 _SCALE_AFTER_RE = re.compile(r"\s*(?:[万萬億亿兆千百만억조천백]|million|billion|thousand)", re.I)
 _NO_NUMBER_STYLE_RE = re.compile(r"(`[^`]*`|\$[^$]*\$|https?://\S+|\{\{[^{}]*\}\})")
 _GROUNDING_RE = re.compile(r"\bgrounding\b(?!\s*\()", re.IGNORECASE)
@@ -56,7 +56,7 @@ _PAPER_SOURCE_RE = re.compile(r"arxiv|doi\.org|proceedings|論文集|予稿集|�
 
 
 def resolve_document_tone(tone: str | None, target_lang: str, blocks: list[str]) -> str | None:
-    """Use the academic rules for a scientific paper unless the user chose another tone."""
+    """Dùng luật học thuật cho bài báo khoa học, trừ khi người dùng chọn văn phong khác."""
     if (tone or "").strip() or target_lang != "vi":
         return tone
     if not any(_REF_HEADING_RE.match(b.strip()) for b in blocks):
@@ -83,7 +83,7 @@ def with_academic_terms(base: Glossary, tone: str | None, target_lang: str) -> G
 
 
 def reference_flags(blocks: list[str]) -> list[bool]:
-    """Flag the blocks that belong to a reference list (its heading is not flagged)."""
+    """Đánh dấu các khối thuộc danh mục tham khảo (không đánh dấu tiêu đề của nó)."""
     flags: list[bool] = []
     inside = False
     for block in blocks:
@@ -99,7 +99,7 @@ def reference_flags(blocks: list[str]) -> list[bool]:
 
 
 def split_reference_sections(text: str) -> list[tuple[bool, str]]:
-    """Split text into `(is_reference_list, part)`; the parts join back to `text`."""
+    """Tách văn bản thành `(là_tham_khảo, phần)`; nối các phần lại sẽ được đúng `text`."""
     lines = text.splitlines(keepends=True)
     parts: list[tuple[bool, str]] = []
     for flag, line in zip(reference_flags(lines), lines):
@@ -111,7 +111,7 @@ def split_reference_sections(text: str) -> list[tuple[bool, str]]:
 
 
 def find_cjk_reference_titles(text: str) -> list[str]:
-    """Return the Japanese/Korean/Chinese titles in `[n] authors. title. venue` entries."""
+    """Trả về các tên bài tiếng Nhật/Hàn/Trung trong mục `[n] tác giả. tên bài. nơi đăng`."""
     titles: list[str] = []
     for entry in re.split(r"(?=\[\d+\])", text):
         if not re.match(r"\[\d+\]", entry):
@@ -126,7 +126,7 @@ def find_cjk_reference_titles(text: str) -> list[str]:
 
 
 def missing_numbers(source: str, translated: str) -> list[str]:
-    """Return source numbers absent from the translation, ignoring separator style."""
+    """Trả về các con số có ở bản gốc nhưng thiếu trong bản dịch, bỏ qua cách viết dấu phân cách."""
 
     def _digits(value: str) -> str:
         return re.sub(r"[.,]", "", value)
@@ -137,7 +137,7 @@ def missing_numbers(source: str, translated: str) -> list[str]:
     missing: list[str] = []
     for match in _NUMBER_RE.finditer(src):
         value = match.group(0)
-        # A lone digit is often spelled out (2つ -> hai)
+        # Chữ số đứng một mình thường được viết bằng chữ (2つ -> hai)
         if len(value) == 1 or _SCALE_AFTER_RE.match(src, match.end()):
             continue
         if _digits(value) not in present and value not in missing:
@@ -146,10 +146,10 @@ def missing_numbers(source: str, translated: str) -> list[str]:
 
 
 def vietnamese_number_style(block: str) -> str:
-    """Use `12.352` and `89,5%` in Vietnamese sentences, leaving table cells untouched.
+    """Viết `12.352` và `89,5%` trong câu tiếng Việt, không đụng đến ô bảng.
 
-    Only unambiguous forms change: thousands groups, percentages and values below one.
-    Versions, section numbers and arXiv ids such as `3.5` or `2109.1234` are kept.
+    Chỉ đổi các dạng rõ ràng: nhóm hàng nghìn, phần trăm và giá trị nhỏ hơn một.
+    Số phiên bản, số mục và mã arXiv như `3.5` hay `2109.1234` được giữ nguyên.
     """
 
     def _convert(line: str) -> str:
@@ -173,7 +173,7 @@ def vietnamese_number_style(block: str) -> str:
 
 
 def is_english_label(text: str) -> bool:
-    """English titles, names and codes quoted in a CJK paper: kept as they are."""
+    """Tên bài, tên riêng và mã tiếng Anh được trích trong bài báo CJK: giữ nguyên."""
     sample = text.strip()
     if _CJK_RE.search(sample) or _VI_RE.search(sample) or len(sample) > 200:
         return False
@@ -183,7 +183,7 @@ def is_english_label(text: str) -> bool:
 
 
 def capitalize_heading(source: str, translated: str) -> str:
-    """Start a translated heading or label with a capital letter."""
+    """Viết hoa chữ đầu của tiêu đề hoặc nhãn đã dịch."""
     if (
         len(source.strip()) <= 40
         and _CJK_RE.match(source.strip())

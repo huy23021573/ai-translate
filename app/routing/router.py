@@ -1,13 +1,13 @@
-"""2-Mode Translation Router (Public vs Internal) with a hard privacy firewall.
+"""Chọn đường dịch 2 chế độ (Public hoặc Internal) với lớp chặn lộ dữ liệu bắt buộc.
 
-Routing rules:
-1. Privacy Firewall (HIGHEST PRIORITY):
-   If `mode == "internal"`, `is_confidential == True`, or `PIIGuard` detects PII
-   -> STRICTLY `internal_llm` ONLY (`provider.is_internal == True`).
-   -> NEVER routes and NEVER falls back to `public_llm`.
-2. Public Mode:
-   `mode == "public"` and no confidential/PII triggers
-   -> `public_llm` (primary), with optional safe fallback to `internal_llm` when
+Luật chọn đường:
+1. Chặn lộ dữ liệu (ƯU TIÊN CAO NHẤT):
+   Nếu `mode == "internal"`, `is_confidential == True` hoặc `PIIGuard` tìm thấy dữ liệu cá nhân
+   -> CHỈ dùng `internal_llm` (`provider.is_internal == True`).
+   -> KHÔNG BAO GIỜ gửi hay chuyển dự phòng sang `public_llm`.
+2. Chế độ Public:
+   `mode == "public"` và không có dấu hiệu bảo mật hay dữ liệu cá nhân
+   -> `public_llm` (chính), có thể chuyển dự phòng an toàn sang `internal_llm` khi
       `fallback_public_to_internal=True`.
 """
 
@@ -35,7 +35,7 @@ class RoutingDecision:
 
 
 class TranslationRouter:
-    """Selects ordered candidate providers enforcing strict Public / Internal isolation."""
+    """Chọn danh sách nhà cung cấp theo thứ tự, tách biệt chặt chẽ Public và Internal."""
 
     def __init__(
         self,
@@ -68,7 +68,7 @@ class TranslationRouter:
             provider = self.providers.get(name)
             if provider is None or not provider.enabled:
                 continue
-            # HARD PRIVACY FIREWALL: block any non-internal provider when private.
+            # CHẶN CỨNG: loại mọi nhà cung cấp bên ngoài khi dữ liệu là riêng tư.
             if require_internal and not provider.is_internal:
                 continue
             selected.append(provider)
@@ -128,7 +128,7 @@ class TranslationRouter:
     def assert_safe_candidates(
         self, decision: RoutingDecision
     ) -> list[TranslationProvider]:
-        """Defense-in-depth runtime guard ensuring no public provider leaks private data."""
+        """Lớp bảo vệ thêm lúc chạy, bảo đảm không nhà cung cấp public nào nhận dữ liệu riêng tư."""
         if not decision.is_private:
             return decision.candidates
         return [p for p in decision.candidates if p.is_internal]

@@ -1,1 +1,1 @@
-"""Structure-preserving document translation package (PDF & Word DOC/DOCX)."""
+"""Dịch tài liệu giữ nguyên cấu trúc (PDF và Word DOC/DOCX)."""

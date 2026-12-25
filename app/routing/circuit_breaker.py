@@ -1,4 +1,4 @@
-"""Simple async-safe circuit breaker for translation providers."""
+"""Bộ ngắt mạch đơn giản cho các nhà cung cấp model."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ CircuitState = Literal["closed", "open", "half_open"]
 
 
 class CircuitBreaker:
-    """Tracks consecutive failures per provider and opens temporarily on outages."""
+    """Đếm số lần lỗi liên tiếp của mỗi nhà cung cấp và tạm ngắt khi có sự cố."""
 
     def __init__(
         self,
@@ -61,9 +61,3 @@ class CircuitBreaker:
             if self._state == "half_open" or self._failure_count >= self.failure_threshold:
                 self._state = "open"
                 self._opened_at = time.monotonic()
-
-    def reset(self) -> None:
-        with self._lock:
-            self._failure_count = 0
-            self._opened_at = None
-            self._state = "closed"

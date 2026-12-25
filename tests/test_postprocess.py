@@ -1,4 +1,4 @@
-"""Tests for post-processing preamble removal and format integrity verification."""
+"""Test bỏ lời mở đầu thừa và kiểm tra định dạng sau khi dịch."""
 
 from __future__ import annotations
 
@@ -64,14 +64,14 @@ class TestPostprocess(unittest.TestCase):
         self.assertEqual(find_leaked_cjk_segments(allowed, allowed_terms=["任天堂"]), [])
 
     def test_target_aware_leakage_allows_cjk_target_and_catches_leaked_vietnamese(self) -> None:
-        # Japanese output MUST NOT be flagged as CJK leakage
+        # Bản dịch tiếng Nhật KHÔNG được báo là còn sót chữ CJK
         ja_out = "お疲れ様でした。明日の会議よろしくお願いいたします。"
         self.assertEqual(
             find_leaked_source_segments(ja_out, source_lang="vi", target_lang="ja"),
             [],
         )
 
-        # Leaked Vietnamese words in English/Japanese output ARE caught
+        # Từ tiếng Việt còn sót trong bản dịch tiếng Anh/Nhật PHẢI bị phát hiện
         en_leaked = "Please check the triển khai pipeline before tomorrow."
         self.assertEqual(
             find_leaked_source_segments(en_leaked, source_lang="vi", target_lang="en"),

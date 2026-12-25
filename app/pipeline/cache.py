@@ -1,8 +1,8 @@
-"""Translation Memory cache with Redis backend + automatic In-Memory LRU fallback.
+"""Bộ nhớ dịch dùng Redis, tự chuyển sang cache LRU trong bộ nhớ khi cần.
 
-Cache key includes:
-  sha256(normalized_text + source_lang + target_lang + tone + glossary_version + privacy_level)
-so entries never collide across tones, glossaries, or privacy boundaries.
+Khóa cache gồm:
+    sha256(văn bản + ngôn ngữ nguồn + ngôn ngữ đích + văn phong + phiên bản thuật ngữ + mức riêng tư)
+nên các bản dịch không bao giờ lẫn giữa các văn phong, bảng thuật ngữ hay mức riêng tư.
 """
 
 from __future__ import annotations
@@ -29,11 +29,11 @@ class CachedTranslation:
 
 
 def normalize_for_cache(text: str) -> str:
-    """Normalize line endings and trim outer whitespace while preserving internal formatting."""
+    """Thống nhất ký tự xuống dòng và bỏ khoảng trắng hai đầu, giữ định dạng bên trong."""
     return re.sub(r"\r\n?", "\n", text).strip()
 
 
-# Bump when prompts or language handling change so older translations are not reused.
+# Tăng số này khi prompt hoặc cách xử lý ngôn ngữ thay đổi, để không dùng lại bản dịch cũ.
 PIPELINE_VERSION = "3"
 
 
@@ -72,18 +72,18 @@ class TranslationCache(ABC):
 
     @abstractmethod
     async def get(self, key: str) -> CachedTranslation | None:
-        """Retrieve a cached entry if present and not expired."""
+        """Lấy một mục trong cache nếu có và chưa hết hạn."""
 
     @abstractmethod
     async def set(self, key: str, value: CachedTranslation) -> None:
-        """Store an entry in Translation Memory."""
+        """Lưu một mục vào bộ nhớ dịch."""
 
     async def close(self) -> None:
         return None
 
 
 class InMemoryTranslationCache(TranslationCache):
-    """Thread-safe LRU + TTL cache used in local dev, tests, or Redis fallback."""
+    """Cache LRU + TTL dùng được từ nhiều luồng, cho máy cá nhân, test hoặc khi không có Redis."""
 
     backend_name = "memory"
 
@@ -117,12 +117,12 @@ class InMemoryTranslationCache(TranslationCache):
 
 
 class RedisTranslationCache(TranslationCache):
-    """Async Redis Translation Memory backed by `redis.asyncio`."""
+    """Bộ nhớ dịch chạy bất đồng bộ trên Redis, dùng `redis.asyncio`."""
 
     backend_name = "redis"
 
     def __init__(self, *, redis_url: str, ttl_seconds: int = 604800) -> None:
-        import redis.asyncio as aioredis  # Optional dependency
+        import redis.asyncio as aioredis  # Thư viện không bắt buộc
 
         self.ttl_seconds = max(1, ttl_seconds)
         self._client = aioredis.from_url(redis_url, decode_responses=True)
@@ -156,7 +156,7 @@ def create_cache(
         try:
             return RedisTranslationCache(redis_url=redis_url, ttl_seconds=ttl_seconds)
         except Exception:
-            # Gracefully fall back to in-memory cache if redis package is missing or URL invalid.
+            # Chuyển sang cache trong bộ nhớ nếu thiếu thư viện redis hoặc URL sai.
             return InMemoryTranslationCache(
                 max_items=max_memory_items, ttl_seconds=ttl_seconds
             )

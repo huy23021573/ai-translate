@@ -1,4 +1,4 @@
-"""Tests for the academic tone (scientific papers into Vietnamese)."""
+"""Test văn phong học thuật (bài báo khoa học sang tiếng Việt)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import unittest
 import pymupdf
 
 from app.documents.batch_translator import BatchSegmentTranslator
+from app.documents.options import TranslationOptions
 from app.documents.pdf_translator import _PdfTextSlot, _plan_reading_order, _split_by_lengths
 from app.models.schemas import TranslateRequest
 from app.pipeline.academic import (
@@ -22,9 +23,9 @@ from app.pipeline.academic import (
 )
 from app.pipeline.postprocess import find_leaked_cjk_segments
 from app.prompts.translation_prompt import build_system_prompt
+from app.providers.base import ProviderResult
 from tests.test_documents import _SEG_RE
 from tests.test_pipeline import _build_service
-from app.providers.base import ProviderResult
 
 REFS = "[1] Takuto Asakura. MioGatto: A Tool. EMNLP, 2021.\n[2] 朝倉卓人, 宮尾祐介. 数式の自動解析. 言語処理学会, 2020."
 
@@ -133,7 +134,10 @@ class TestAcademicPipeline(unittest.IsolatedAsyncioTestCase):
     async def test_document_keeps_references_and_glosses_once(self) -> None:
         service, provider, _ = self._service()
         segments = ["グラウンディングを行う。", "グラウンディングを評価する。", "参考文献", *REFS.split("\n")]
-        out, _ = await BatchSegmentTranslator(service).translate_segments(segments, tone="academic")
+        out, _ = await BatchSegmentTranslator(service).translate_segments(
+            segments,
+            options=TranslationOptions(tone="academic"),
+        )
         self.assertEqual("\n".join(out).count("(gắn nghĩa)"), 1)
         self.assertEqual(out[3], segments[3])
         self.assertIn("数式の自動解析 [Phân tích công thức được]", out[4])

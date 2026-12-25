@@ -1,7 +1,7 @@
-"""Build a Word file whose pages look exactly like a translated PDF.
+"""Tạo file Word có các trang trông giống hệt bản PDF đã dịch.
 
-Word converts PDFs into its own flowing layout when it opens them, which moves columns and
-figures. Here every page is one full-page picture, so nothing can move (nor be edited).
+Khi mở PDF, Word đổi sang cách dàn trang riêng làm cột và hình bị xê dịch. Ở đây mỗi trang là
+một ảnh phủ kín trang, nên không gì bị xê dịch (và cũng không sửa được).
 """
 
 from __future__ import annotations
@@ -17,12 +17,12 @@ _MAX_PNG_BYTES = 1_500_000
 def _page_picture(page: Any) -> bytes:
     pixmap = page.get_pixmap(dpi=_PAGE_DPI, alpha=False)
     png = pixmap.tobytes("png")
-    # Scans and photos compress far better as JPEG
+    # Bản scan và ảnh chụp nén bằng JPEG nhẹ hơn nhiều
     return png if len(png) <= _MAX_PNG_BYTES else pixmap.tobytes("jpeg", jpg_quality=88)
 
 
 def _pin_to_page(run: Any, index: int) -> None:
-    """Turn the run's inline picture into one fixed at the top-left corner of the page."""
+    """Đổi ảnh trong dòng của run thành ảnh cố định ở góc trên bên trái trang."""
     from docx.oxml import OxmlElement, parse_xml
     from docx.oxml.ns import nsdecls, qn
 
@@ -48,16 +48,12 @@ PagePicture = tuple[float, float, bytes]
 
 
 def iter_page_pictures(pdf_bytes: bytes) -> Iterator[PagePicture]:
-    """Yield `(width, height, picture)` of each page. PyMuPDF must stay on one thread."""
+    """Trả lần lượt `(rộng, cao, ảnh)` của từng trang. PyMuPDF phải chạy trên cùng một luồng."""
     import pymupdf
 
     with pymupdf.open(stream=pdf_bytes, filetype="pdf") as pdf:
         for page in pdf:
             yield round(page.rect.width, 1), round(page.rect.height, 1), _page_picture(page)
-
-
-def build_word_copy(pdf_bytes: bytes) -> bytes:
-    return build_word_from_pictures(list(iter_page_pictures(pdf_bytes)))
 
 
 def build_word_from_pictures(pages: list[PagePicture]) -> bytes:

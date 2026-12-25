@@ -1,4 +1,4 @@
-"""FastAPI application factory and lifespan wiring (2-Mode: Public & Internal)."""
+"""Tạo ứng dụng FastAPI và nối các thành phần khi khởi động (2 chế độ: Public và Internal)."""
 
 from __future__ import annotations
 
@@ -30,8 +30,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        # Separate HTTP clients so Public API ALWAYS enforces strict TLS verification,
-        # while Internal LAN LLM can optionally allow self-signed certs via INTERNAL_LLM_VERIFY_SSL.
+        # Tách riêng HTTP client để API Public LUÔN kiểm tra chứng chỉ TLS chặt chẽ,
+        # còn LLM trong mạng LAN có thể cho phép chứng chỉ tự ký qua INTERNAL_LLM_VERIFY_SSL.
         public_http_client = httpx.AsyncClient(
             timeout=cfg.http_timeout_seconds, verify=True
         )

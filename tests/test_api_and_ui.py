@@ -1,4 +1,4 @@
-"""Integration tests for 2-mode FastAPI routes, Web UI assets, and think-tag filter."""
+"""Test tích hợp cho API 2 chế độ, giao diện web và bộ lọc thẻ think."""
 
 from __future__ import annotations
 
@@ -89,7 +89,7 @@ class TestAPIAndWebUI(unittest.TestCase):
             self.assertIn("translategemma:12b", internal_entry["available_models"])
             self.assertIn("qwen3:14b", internal_entry["available_models"])
 
-            # Public mode -> public_llm
+            # Chế độ Public -> public_llm
             tr_pub = client.post(
                 "/v1/translate",
                 json={"text": "Good morning team!", "source_lang": "auto", "mode": "public"},
@@ -97,7 +97,7 @@ class TestAPIAndWebUI(unittest.TestCase):
             self.assertEqual(tr_pub.status_code, 200)
             self.assertEqual(tr_pub.json()["provider_used"], "public_llm")
 
-            # Internal mode -> internal_llm
+            # Chế độ Internal -> internal_llm
             tr_int = client.post(
                 "/v1/translate",
                 json={"text": "Internal report", "source_lang": "auto", "mode": "internal"},
@@ -106,7 +106,7 @@ class TestAPIAndWebUI(unittest.TestCase):
             self.assertEqual(tr_int.json()["provider_used"], "internal_llm")
             self.assertEqual(tr_int.json()["privacy_level"], "private")
 
-            # Reverse translation: Vietnamese -> Japanese / English / Korean / Chinese
+            # Dịch ngược: tiếng Việt -> Nhật / Anh / Hàn / Trung
             for target in ("en", "ja", "ko", "zh-CN", "zh-TW"):
                 tr_rev = client.post(
                     "/v1/translate",

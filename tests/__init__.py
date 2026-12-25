@@ -1,1 +1,1 @@
-"""Unit and integration test suite for Hybrid Translation Service."""
+"""Bộ test đơn vị và tích hợp của dịch vụ dịch."""

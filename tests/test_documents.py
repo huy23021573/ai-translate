@@ -1,4 +1,4 @@
-"""Tests for structure-preserving Word (.docx) and PDF (.pdf) document translation."""
+"""Test dịch Word (.docx) và PDF (.pdf) giữ nguyên cấu trúc."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import unittest
 
 from app.core.config import Settings
 from app.core.observability import MetricsCollector
+from app.documents.options import TranslationOptions
 from app.documents.service import DocumentTranslationService
 from app.pipeline.cache import InMemoryTranslationCache
 from app.pipeline.glossary import Glossary
@@ -33,7 +34,7 @@ _SEG_RE = re.compile(r'<seg\s+id=["\']?(\d+)["\']?\s*>([\s\S]*?)</seg>', re.IGNO
 
 
 class _BatchAwareDocFakeProvider(FakeProvider):
-    """Fake LLM provider that honors `<seg id="N">...</seg>` batch protocol and `<rN>` inline tags."""
+    """LLM giả lập tuân theo lô `<seg id="N">...</seg>` và thẻ `<rN>` trong câu."""
 
     def __init__(self, *, name: str, kind: str, is_internal: bool, prefix: str) -> None:
         super().__init__(name=name, kind=kind, is_internal=is_internal)  # type: ignore[arg-type]
@@ -47,7 +48,7 @@ class _BatchAwareDocFakeProvider(FakeProvider):
                 text,
             ) if "<r" in text else "明日の会議の報告書です。"
 
-        # Default Vietnamese output with full diacritics while keeping <rN> tags intact
+        # Mặc định trả tiếng Việt đủ dấu và giữ nguyên thẻ <rN>
         if "<r" in text:
             return re.sub(
                 r"(<r\d+>)([\s\S]*?)(</r\d+>)",
@@ -85,28 +86,28 @@ class _BatchAwareDocFakeProvider(FakeProvider):
 def _make_sample_docx() -> bytes:
     document = docx.Document()
 
-    # Header & Footer
+    # Đầu trang và chân trang
     section = document.sections[0]
     section.header.paragraphs[0].text = "Quarterly Engineering Report"
     section.footer.paragraphs[0].text = "Confidential Footer Note"
 
-    # Heading 1
+    # Tiêu đề cấp 1
     document.add_heading("System Architecture Overview", level=1)
 
-    # Mixed inline formatting paragraph (Normal + Bold Colored + Normal)
+    # Đoạn có nhiều định dạng (thường + đậm có màu + thường)
     p = document.add_paragraph()
-    r1 = p.add_run("Please check the ")
+    p.add_run("Please check the ")
     r2 = p.add_run("deployment pipeline")
     r2.bold = True
     r2.font.color.rgb = RGBColor(0x25, 0x63, 0xEB)
     p.add_run(" before release.")
 
-    # Table with merged header row + numeric cell
+    # Bảng có hàng đầu gộp ô và một ô số
     table = document.add_table(rows=2, cols=2)
     merged = table.cell(0, 0).merge(table.cell(0, 1))
     merged.text = "Service Summary Table"
     table.cell(1, 0).text = "Active Workers"
-    table.cell(1, 1).text = "2048"  # Pure number -> must remain "2048"
+    table.cell(1, 1).text = "2048"  # Chỉ là số -> phải giữ nguyên "2048"
 
     buf = io.BytesIO()
     document.save(buf)
@@ -117,7 +118,7 @@ def _make_sample_pdf(*, include_pii_on_page2: bool = False, scan_only: bool = Fa
     pdf = pymupdf.open()
     page1 = pdf.new_page(width=595, height=842)
 
-    # Draw a colored header banner & table border (must survive redaction!)
+    # Vẽ dải tiêu đề màu và viền bảng (phải còn sau khi xóa chữ!)
     page1.draw_rect(
         pymupdf.Rect(40, 35, 555, 95),
         color=(0.15, 0.39, 0.92),
@@ -125,17 +126,17 @@ def _make_sample_pdf(*, include_pii_on_page2: bool = False, scan_only: bool = Fa
         width=1.5,
     )
 
-    # Embed a tiny 2x2 PNG image (must survive redaction!)
+    # Nhúng ảnh PNG 2x2 (phải còn sau khi xóa chữ!)
     pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 8, 8), False)
     pix.clear_with(200)
     page1.insert_image(pymupdf.Rect(500, 45, 540, 85), pixmap=pix)
 
     if not scan_only:
         page1.insert_text((55, 68), "Project Status Report", fontsize=16)
-        # Two side-by-side columns
+        # Hai cột cạnh nhau
         page1.insert_text((55, 140), "Left column summary of architecture.", fontsize=11)
         page1.insert_text((310, 140), "Right column deployment schedule.", fontsize=11)
-        # Pure numeric cell -> must not be sent for translation
+        # Ô chỉ có số -> không được gửi đi dịch
         page1.insert_text((55, 200), "99.95%", fontsize=11)
 
         if include_pii_on_page2:
@@ -183,36 +184,34 @@ def _build_doc_service(
 class TestDocumentTranslation(unittest.IsolatedAsyncioTestCase):
     async def test_docx_preserves_headings_inline_styles_tables_and_headers(self) -> None:
         doc_service, _ = _build_doc_service()
-        # Use a clean non-confidential sample so it routes to public_llm
+        # Dùng mẫu không có dữ liệu bảo mật để đi qua public_llm
         raw_docx = _make_sample_docx()
         result = await doc_service.translate_document(
             raw_docx,
             filename="report.docx",
-            source_lang="en",
-            target_lang="vi",
-            mode="public",
+            options=TranslationOptions(source_lang="en", target_lang="vi", mode="public"),
         )
         self.assertEqual(result.output_filename, "report.vi.docx")
 
         out_doc = docx.Document(io.BytesIO(result.content))
-        # Heading 1 style preserved
+        # Kiểu Heading 1 được giữ
         self.assertEqual(out_doc.paragraphs[0].style.name, "Heading 1")
         self.assertIn("System Architecture Overview", out_doc.paragraphs[0].text)
         self.assertIn("Tiếng Việt", out_doc.paragraphs[0].text)
 
-        # Inline bold + RGB color preserved on the styled run!
+        # Chữ đậm + màu RGB trong câu được giữ trên đúng run!
         styled_p = out_doc.paragraphs[1]
         bold_runs = [r for r in styled_p.runs if r.bold]
         self.assertTrue(bold_runs, "Expected bold inline run to be preserved")
         self.assertEqual(str(bold_runs[0].font.color.rgb), "2563EB")
 
-        # Table structure & merged cell + numeric cell intact
+        # Cấu trúc bảng, ô gộp và ô số còn nguyên
         self.assertEqual(len(out_doc.tables), 1)
         tbl = out_doc.tables[0]
         self.assertIn("Service Summary Table", tbl.cell(0, 0).text)
         self.assertEqual(tbl.cell(1, 1).text, "2048")
 
-        # Header & footer translated
+        # Đầu trang và chân trang đã được dịch
         self.assertIn("Quarterly Engineering Report", out_doc.sections[0].header.paragraphs[0].text)
         self.assertIn("Tiếng Việt", out_doc.sections[0].header.paragraphs[0].text)
 
@@ -220,13 +219,11 @@ class TestDocumentTranslation(unittest.IsolatedAsyncioTestCase):
         doc_service, _ = _build_doc_service()
         raw_pdf = _make_sample_pdf()
 
-        # 1. Translate EN -> VI
+        # 1. Dịch EN -> VI, kiểm tra bản tiếng Việt
         res_vi = await doc_service.translate_document(
             raw_pdf,
             filename="architecture.pdf",
-            source_lang="en",
-            target_lang="vi",
-            mode="public",
+            options=TranslationOptions(source_lang="en", target_lang="vi", mode="public"),
         )
         self.assertEqual(res_vi.output_filename, "architecture.vi.pdf")
 
@@ -236,19 +233,17 @@ class TestDocumentTranslation(unittest.IsolatedAsyncioTestCase):
             extracted = page.get_text()
             self.assertIn("Tiếng Việt", extracted)
             self.assertIn("99.95%", extracted)
-            # Vector banner & embedded image survived redaction!
+            # Dải màu và ảnh nhúng vẫn còn sau khi xóa chữ!
             self.assertGreaterEqual(len(page.get_drawings()), 1)
             self.assertEqual(len(page.get_images()), 1)
         finally:
             out_pdf.close()
 
-        # 2. Reverse translate -> JA (verifies CJK font rendering in output PDF)
+        # 2. Dịch ngược -> JA (kiểm tra font CJK trong PDF kết quả)
         res_ja = await doc_service.translate_document(
             raw_pdf,
             filename="architecture.pdf",
-            source_lang="auto",
-            target_lang="ja",
-            mode="public",
+            options=TranslationOptions(source_lang="auto", target_lang="ja", mode="public"),
         )
         out_ja = pymupdf.open(stream=res_ja.content, filetype="pdf")
         try:
@@ -263,13 +258,12 @@ class TestDocumentTranslation(unittest.IsolatedAsyncioTestCase):
         res = await doc_service.translate_document(
             pii_pdf,
             filename="contract.pdf",
-            source_lang="en",
-            target_lang="vi",
-            mode="public",  # User left mode=public, but Page 2 has email + phone!
+            # Người dùng để mode=public, nhưng trang 2 có email + số điện thoại!
+            options=TranslationOptions(source_lang="en", target_lang="vi", mode="public"),
         )
         self.assertEqual(res.stats.privacy_level, "private")
         self.assertTrue(res.stats.pii_detected)
-        # Critical invariant: ZERO segments (not even Page 1!) sent to public_llm
+        # Điều bắt buộc: KHÔNG đoạn nào (kể cả trang 1!) được gửi tới public_llm
         self.assertEqual(len(providers["public_llm"].calls), 0)
         self.assertGreater(len(providers["internal_llm"].calls), 0)
 
@@ -290,7 +284,7 @@ class TestDocumentTranslation(unittest.IsolatedAsyncioTestCase):
 
         raw_docx = _make_sample_docx()
         with TestClient(app) as client:
-            # 1. Direct file endpoint
+            # 1. Endpoint dịch file trực tiếp
             direct_res = client.post(
                 "/v1/translate/file",
                 files={
@@ -305,7 +299,7 @@ class TestDocumentTranslation(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(direct_res.status_code, 200)
             self.assertIn("filename*=UTF-8''", direct_res.headers["content-disposition"])
 
-            # 2. Async job workflow (start -> poll -> download)
+            # 2. Quy trình chạy nền (bắt đầu -> hỏi trạng thái -> tải về)
             start_res = client.post(
                 "/v1/translate/document",
                 files={"file": ("spec.pdf", _make_sample_pdf(), "application/pdf")},
@@ -331,7 +325,7 @@ class TestDocumentTranslation(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(dl_res.headers["content-type"], "application/pdf")
             self.assertTrue(dl_res.content.startswith(b"%PDF"))
 
-            # 3. PDF side-by-side comparison metadata & PNG page rendering endpoints
+            # 3. Endpoint dữ liệu đối chiếu PDF và vẽ trang thành PNG
             cmp_pdf = client.get(f"/v1/translate/document/{job_id}/comparison")
             self.assertEqual(cmp_pdf.status_code, 200)
             cmp_pdf_body = cmp_pdf.json()
@@ -346,7 +340,7 @@ class TestDocumentTranslation(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(img_res.headers["content-type"], "image/png")
                 self.assertTrue(img_res.content.startswith(b"\x89PNG\r\n\x1a\n"))
 
-            # 4. DOCX structured comparison layout (headings, inline HTML, merged table colspan)
+            # 4. Bố cục đối chiếu DOCX (tiêu đề, HTML trong câu, ô gộp của bảng)
             start_docx = client.post(
                 "/v1/translate/document",
                 files={
@@ -373,17 +367,17 @@ class TestDocumentTranslation(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(docx_data["docx_layout"])
             table_blocks = [b for b in docx_data["docx_layout"] if b["type"] == "table"]
             self.assertEqual(len(table_blocks), 1)
-            # Merged first row cell must carry colspan=2
+            # Ô gộp của hàng đầu phải có colspan=2
             self.assertEqual(table_blocks[0]["rows"][0][0]["colspan"], 2)
 
     async def test_pdf_preserves_multicol_bordered_and_borderless_table_columns_and_alignment(
         self,
     ) -> None:
-        """Regression test: PDF table columns (bordered & borderless) must stay in their columns, never collapsing left."""
+        """Test chống lỗi cũ: cột của bảng PDF (có viền và không viền) phải ở đúng cột, không dồn sang trái."""
         pdf = pymupdf.open()
         page = pdf.new_page(width=595, height=842)
 
-        # 1. Bordered 3-column x 3-row table: Col1=[50..200], Col2=[200..350], Col3=[350..500]
+        # 1. Bảng có viền 3 cột x 3 hàng: Cột 1=[50..200], Cột 2=[200..350], Cột 3=[350..500]
         col_xs = [50, 200, 350, 500]
         row_ys = [100, 136, 172, 208]
         for y in row_ys:
@@ -398,18 +392,18 @@ class TestDocumentTranslation(unittest.IsolatedAsyncioTestCase):
         ]
         for r_idx, (c1, c2, c3) in enumerate(rows_data):
             y_base = row_ys[r_idx] + 22
-            # Col 1: left-aligned at x = 58
+            # Cột 1: căn trái tại x = 58
             page.insert_text((58, y_base), c1, fontsize=10.5)
-            # Col 2: centered inside [200..350]
+            # Cột 2: căn giữa trong [200..350]
             w2 = pymupdf.get_text_length(c2, fontname="helv", fontsize=10.5)
             x2 = 200 + (150 - w2) * 0.5
             page.insert_text((x2, y_base), c2, fontsize=10.5)
-            # Col 3: right-aligned near x = 492 inside [350..500]
+            # Cột 3: căn phải gần x = 492 trong [350..500]
             w3 = pymupdf.get_text_length(c3, fontname="helv", fontsize=10.5)
             x3 = 492 - w3
             page.insert_text((x3, y_base), c3, fontsize=10.5)
 
-        # 2. Borderless 3-column rows below (no vertical lines, separated by X-gaps)
+        # 2. Các hàng 3 cột không viền bên dưới (không có đường kẻ dọc, cách nhau bằng khoảng trống)
         for y_base, (b1, b2, b3) in [
             (270, ("Product", "Category", "Notes")),
             (296, (" Router", "Hardware", "Approved")),
@@ -425,17 +419,15 @@ class TestDocumentTranslation(unittest.IsolatedAsyncioTestCase):
         res = await doc_service.translate_document(
             raw_pdf,
             filename="table_layout.pdf",
-            source_lang="en",
-            target_lang="vi",
-            mode="public",
+            options=TranslationOptions(source_lang="en", target_lang="vi", mode="public"),
         )
 
         out_pdf = pymupdf.open(stream=res.content, filetype="pdf")
         try:
             out_page = out_pdf[0]
-            words = out_page.get_text("words")  # (x0, y0, x1, y1, word, block, line, wno)
+            words = out_page.get_text("words")  # (x0, y0, x1, y1, từ, khối, dòng, số thứ tự từ)
 
-            # Check bordered table band (y in 95..215)
+            # Kiểm tra dải bảng có viền (y trong 95..215)
             bordered_words = [w for w in words if 95 <= w[1] <= 215]
             col1_words = [w for w in bordered_words if 48 <= w[0] < 198]
             col2_words = [w for w in bordered_words if 200 <= w[0] < 348]
@@ -444,11 +436,11 @@ class TestDocumentTranslation(unittest.IsolatedAsyncioTestCase):
             self.assertGreaterEqual(len(col1_words), 3, "Col 1 must retain translated words")
             self.assertGreaterEqual(len(col2_words), 3, "Col 2 must NOT collapse into Col 1")
             self.assertGreaterEqual(len(col3_words), 3, "Col 3 must NOT collapse into Col 1/2")
-            # Right-aligned Col 3 words must reach near the right border of Col 3 (~492)
+            # Từ căn phải ở cột 3 phải chạm gần viền phải của cột 3 (~492)
             max_col3_x1 = max(w[2] for w in col3_words)
             self.assertGreaterEqual(max_col3_x1, 470.0)
 
-            # Check borderless multi-column band (y in 252..325)
+            # Kiểm tra dải nhiều cột không viền (y trong 252..325)
             borderless_words = [w for w in words if 252 <= w[1] <= 325]
             bl_col1 = [w for w in borderless_words if w[0] < 210]
             bl_col2 = [w for w in borderless_words if 225 <= w[0] < 405]
@@ -461,12 +453,12 @@ class TestDocumentTranslation(unittest.IsolatedAsyncioTestCase):
             out_pdf.close()
 
     async def test_docx_preserves_vertical_rowspan_horizontal_colspan_and_tab_stops(self) -> None:
-        """Regression test: DOCX tables with vMerge/gridSpan and tab-aligned paragraphs preserve column structure."""
+        """Test chống lỗi cũ: bảng DOCX có vMerge/gridSpan và đoạn căn bằng tab giữ đúng cột."""
         document = docx.Document()
-        # 1. Tab-aligned 3-column line
+        # 1. Dòng 3 cột căn bằng tab
         document.add_paragraph("Department\tOwner\tBudget Status")
 
-        # 2. 3x3 Table with horizontal colspan=2 on Row 0 Col 1..2 and vertical rowspan=2 on Row 1..2 Col 0
+        # 2. Bảng 3x3 có colspan=2 ngang ở hàng 0 cột 1..2 và rowspan=2 dọc ở hàng 1..2 cột 0
         tbl = document.add_table(rows=3, cols=3)
         tbl.cell(0, 0).text = "Group"
         merged_top = tbl.cell(0, 1).merge(tbl.cell(0, 2))
@@ -486,12 +478,10 @@ class TestDocumentTranslation(unittest.IsolatedAsyncioTestCase):
         result = await doc_service.translate_document(
             buf.getvalue(),
             filename="matrix.docx",
-            source_lang="en",
-            target_lang="vi",
-            mode="public",
+            options=TranslationOptions(source_lang="en", target_lang="vi", mode="public"),
         )
 
-        # Verify actual `.docx` preserves exact `\t` tab delimiters
+        # Kiểm tra file `.docx` thật giữ đúng các dấu tab `\t`
         out_doc = docx.Document(io.BytesIO(result.content))
         tab_text = out_doc.paragraphs[0].text
         self.assertEqual(tab_text.count("\t"), 2, f"Expected 2 tab stops preserved, got: {tab_text!r}")
@@ -500,33 +490,33 @@ class TestDocumentTranslation(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Owner", tab_cols[1])
         self.assertIn("Budget Status", tab_cols[2])
 
-        # Verify preview `docx_layout` emits exact rowspan, colspan, and column widths
+        # Kiểm tra `docx_layout` xem trước có đúng rowspan, colspan và độ rộng cột
         table_layouts = [b for b in result.docx_layout if b["type"] == "table"]
         self.assertEqual(len(table_layouts), 1)
         t_lay = table_layouts[0]
         self.assertEqual(len(t_lay["col_widths"]), 3)
         self.assertAlmostEqual(sum(t_lay["col_widths"]), 100.0, delta=0.5)
 
-        # Row 0: [colspan=1, colspan=2]
+        # Hàng 0: [colspan=1, colspan=2]
         self.assertEqual(len(t_lay["rows"][0]), 2)
         self.assertEqual(t_lay["rows"][0][0]["colspan"], 1)
         self.assertEqual(t_lay["rows"][0][1]["colspan"], 2)
 
-        # Row 1: [rowspan=2, rowspan=1, rowspan=1]
+        # Hàng 1: [rowspan=2, rowspan=1, rowspan=1]
         self.assertEqual(len(t_lay["rows"][1]), 3)
         self.assertEqual(t_lay["rows"][1][0]["rowspan"], 2)
         self.assertEqual(t_lay["rows"][1][1]["rowspan"], 1)
         self.assertEqual(t_lay["rows"][1][2]["rowspan"], 1)
 
-        # Row 2: only 2 cells emitted because Col 0 is occupied by Row 1's rowspan=2!
+        # Hàng 2: chỉ có 2 ô vì cột 0 đã bị rowspan=2 của hàng 1 chiếm!
         self.assertEqual(len(t_lay["rows"][2]), 2)
 
     async def test_paddle_hybrid_pdf_layout_formula_shielding_and_scanned_ocr(self) -> None:
-        """Integration test: verifies Paddle layout formula protection + real PP-DocLayout-M & PaddleOCR on scanned PDF."""
+        """Test tích hợp: bảo vệ công thức theo bố cục Paddle, chạy PP-DocLayout-M và PaddleOCR thật trên PDF scan."""
         from app.documents.paddle_layout import PaddleLayoutRegion, is_paddle_available
         from app.documents.pdf_translator import _extract_page_slots
 
-        # 1. Verify formula/seal protected-region shielding in `_extract_page_slots`
+        # 1. Kiểm tra vùng công thức/con dấu được bảo vệ trong `_extract_page_slots`
         pdf = pymupdf.open()
         p = pdf.new_page(width=595, height=842)
         p.insert_text((55, 90), "Introduction to the optimization theorem.", fontsize=12)
@@ -563,13 +553,13 @@ class TestDocumentTranslation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(slot_texts), 2)
         self.assertTrue(any("Introduction" in t for t in slot_texts))
         self.assertTrue(any("Conclusion" in t for t in slot_texts))
-        # Protected formula region must NOT be extracted for redaction/translation!
+        # Vùng công thức được bảo vệ KHÔNG được lấy ra để xóa hay dịch!
         self.assertFalse(any("Sigma" in t for t in slot_texts))
 
         if not is_paddle_available():
             return
 
-        # 2. Build a 100% raster SCANNED PDF (0 embedded text glyphs — pure PNG image of English text!)
+        # 2. Tạo PDF SCAN 100% là ảnh (không có chữ nhúng, chỉ là ảnh PNG của chữ tiếng Anh!)
         src_doc = pymupdf.open()
         sp = src_doc.new_page(width=595, height=400)
         sp.insert_text((70, 110), "Quarterly Security Report", fontsize=20)
@@ -584,7 +574,7 @@ class TestDocumentTranslation(unittest.IsolatedAsyncioTestCase):
         scanned_doc = pymupdf.open()
         scan_page = scanned_doc.new_page(width=595, height=400)
         scan_page.insert_image(pymupdf.Rect(0, 0, 595, 400), stream=raster_png)
-        # Confirm input PDF truly has ZERO digital text layer
+        # Xác nhận PDF đầu vào thật sự KHÔNG có lớp chữ
         self.assertEqual(scan_page.get_text("text").strip(), "")
         scanned_bytes = scanned_doc.tobytes()
         scanned_doc.close()
@@ -593,10 +583,7 @@ class TestDocumentTranslation(unittest.IsolatedAsyncioTestCase):
         res = await doc_service.translate_document(
             scanned_bytes,
             filename="scanned_report.pdf",
-            source_lang="en",
-            target_lang="vi",
-            mode="internal",
-            internal_model="translategemma:12b",
+            options=TranslationOptions(source_lang="en", target_lang="vi", mode="internal", internal_model="translategemma:12b"),
         )
         self.assertEqual(res.stats.privacy_level, "private")
         self.assertEqual(len(providers["public_llm"].calls), 0)

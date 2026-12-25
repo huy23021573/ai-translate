@@ -1,11 +1,11 @@
-"""Batched segment translator for layout-preserving PDF & DOCX translation.
+"""Dịch các đoạn của tài liệu PDF và DOCX theo lô, giữ nguyên bố cục.
 
-Key guarantees:
-1. Whole-document privacy scan upfront: if ANY page/paragraph triggers `PIIGuard`
-   or `mode == "internal"`, the ENTIRE file is locked to internal providers only.
-2. Deduplicates repeated headers/footers/labels across pages and checks Translation Memory.
-3. Groups segments into `<seg id="N">...</seg>` batches for high throughput & consistent context,
-   with automatic per-segment fallback via `TranslationService` if any tag is missing or leaks script.
+Những điều được bảo đảm:
+1. Quét dữ liệu riêng tư của CẢ tài liệu trước khi dịch: chỉ cần MỘT trang hay đoạn bị `PIIGuard`
+   phát hiện, hoặc `mode == "internal"`, là TOÀN BỘ file chỉ được dùng model nội bộ.
+2. Đầu trang, chân trang, nhãn lặp lại chỉ dịch một lần, và có tra bộ nhớ dịch.
+3. Gom các đoạn thành lô `<seg id="N">...</seg>` để dịch nhanh và thống nhất ngữ cảnh. Đoạn nào mất
+   thẻ hoặc còn sót chữ gốc thì tự dịch lại riêng qua `TranslationService`.
 """
 
 from __future__ import annotations
@@ -17,10 +17,11 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 from app.documents.inline_math import MATH_TOKEN_RE
+from app.documents.inline_tags import from_markdown, to_markdown
+from app.documents.options import TranslationOptions
 from app.models.schemas import (
     DetectedLang,
     PrivacyLevel,
-    SourceLang,
     TargetLang,
     TranslateRequest,
     TranslationMode,
@@ -52,29 +53,40 @@ from app.pipeline.postprocess import (
 )
 from app.pipeline.service import TranslationService
 from app.prompts.translation_prompt import LANG_LABELS, is_translategemma_model
-from app.providers.base import AllProvidersFailedError, ProviderRequest
+from app.providers.base import (
+    AllProvidersFailedError,
+    ProviderRequest,
+    ProviderResult,
+    TranslationProvider,
+)
+from app.routing.fallback import ProviderAttempts
 from app.routing.router import RoutingDecision
 
 _SEG_TAG_RE = re.compile(r'<seg\s+id=["\']?(\d+)["\']?\s*>([\s\S]*?)</seg>', re.IGNORECASE)
-# Inline run tags `<r0>...</r0>` used by DOCX inline style preservation
+# Thẻ `<r0>...</r0>` đánh dấu kiểu chữ trong câu
 _INLINE_TAG_STRIP_RE = re.compile(r"</?r\d+>")
-# Strings with no letters at all (numbers, dates, symbols, currencies) or pure URLs
+# Chuỗi không có chữ cái nào (số, ngày, ký hiệu, tiền tệ) hoặc chỉ là URL
 _PURE_URL_OR_EMAIL_RE = re.compile(
     r"^(?:https?://\S+|[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})$"
 )
 
 ProgressCallback = Callable[[int, int, str], Awaitable[None] | None]
+# Nhận vị trí của đoạn và bản dịch khi cả nhóm đã xong. Danh sách trả về mới là bản cuối:
+# cách dùng từ học thuật chỉ được chỉnh ở đó.
+SegmentCallback = Callable[[int, str], None]
+# Khi có người đang xem, dịch và hiện mỗi lần chừng này đoạn, từ trên xuống dưới
+LIVE_GROUP_SIZE = 5
 
 
 def is_translatable_segment(text: str) -> bool:
-    """Return True if segment contains actual human language letters worth translating."""
+    """True nếu đoạn có chữ thật sự cần dịch."""
     stripped = MATH_TOKEN_RE.sub("", _INLINE_TAG_STRIP_RE.sub("", text)).strip()
     if not stripped:
         return False
     if _PURE_URL_OR_EMAIL_RE.match(stripped):
         return False
     if len(stripped) == 1 and stripped.isascii():
-        return False  # Labels such as `A`, `B` in tables
+        return False  # Nhãn như `A`, `B` trong bảng
     return any(ch.isalpha() for ch in stripped)
 
 
@@ -97,11 +109,21 @@ class BatchTranslationStats:
     input_tokens: int = 0
     output_tokens: int = 0
 
+    def add_call(
+        self, provider: str, model: str, fallback: bool, input_tokens: int, output_tokens: int
+    ) -> None:
+        """Cộng thêm số liệu của một lần gọi model."""
+        self.provider_used = provider
+        self.model_used = model
+        self.fallback_triggered = self.fallback_triggered or fallback
+        self.input_tokens += input_tokens
+        self.output_tokens += output_tokens
+
 
 def merge_stats(
     total: BatchTranslationStats | None, part: BatchTranslationStats
 ) -> BatchTranslationStats:
-    """Add the figures of one translated part to those of the parts before it."""
+    """Cộng số liệu của một phần đã dịch vào các phần trước."""
     if total is None:
         return part
     total.provider_used = part.provider_used or total.provider_used
@@ -118,10 +140,10 @@ def merge_stats(
 
 @dataclass(slots=True)
 class DocumentContext:
-    """What the parts of one document share when they are translated one after another.
+    """Những gì các phần của một tài liệu dùng chung khi được dịch lần lượt.
 
-    `text` is the text of the WHOLE document: the privacy scan and the language detection use it
-    before the first part is sent, so a later page can still lock the whole file to internal models.
+    `text` là chữ của CẢ tài liệu: phần quét riêng tư và nhận diện ngôn ngữ dùng nó trước khi gửi
+    phần đầu tiên, nên một trang ở cuối vẫn khóa được cả file vào model nội bộ.
     """
 
     text: str
@@ -133,18 +155,24 @@ class DocumentContext:
     grounding_glossed: bool = False
 
 
-def _explain_document_lock(translate):
-    """Add the PII types found in the whole document to a failure.
+def _keep_outer_space(source: str, translated: str) -> str:
+    leading = source[: len(source) - len(source.lstrip())]
+    trailing = source[len(source.rstrip()) :]
+    return f"{leading}{translated}{trailing}"
 
-    Single segments are sent as already confidential, so their own errors do not know why.
+
+def _explain_document_lock(translate):
+    """Thêm vào lỗi các loại dữ liệu cá nhân tìm thấy trong cả tài liệu.
+
+    Từng đoạn được gửi đi khi đã đánh dấu bảo mật, nên lỗi của riêng đoạn đó không biết lý do.
     """
 
     @functools.wraps(translate)
-    async def wrapper(self, segments, **options):
+    async def wrapper(self, segments, **kwargs):
         try:
-            return await translate(self, segments, **options)
+            return await translate(self, segments, **kwargs)
         except AllProvidersFailedError as exc:
-            context = options.get("context")
+            context = kwargs.get("context")
             if context is not None:
                 exc.pii_types = list(context.pii_types)
             raise
@@ -153,7 +181,7 @@ def _explain_document_lock(translate):
 
 
 class BatchSegmentTranslator:
-    """Translates a list of document text segments while preserving structure tags."""
+    """Dịch danh sách đoạn văn của tài liệu và giữ các thẻ cấu trúc."""
 
     def __init__(self, service: TranslationService) -> None:
         self.service = service
@@ -195,6 +223,28 @@ class BatchSegmentTranslator:
             batches.append(current)
         return batches
 
+    async def _stream_batch(
+        self,
+        provider: TranslationProvider,
+        request: ProviderRequest,
+    ) -> ProviderResult:
+        """Như `provider.translate`, nhưng chỉ tính hết giờ khi model im lặng."""
+        text = ""
+        model_name, in_tok, out_tok = "", 0, 0
+        async for delta in provider.translate_stream(request):
+            text += delta.text
+            model_name = delta.model_name or model_name
+            in_tok = max(in_tok, delta.input_tokens)
+            out_tok = max(out_tok, delta.output_tokens)
+        return ProviderResult(
+            translated_text=text,
+            provider_name=provider.name,
+            model_name=model_name
+            or self.service._resolve_active_model_name(provider, request.preferred_model),
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+        )
+
     async def _call_batch_provider(
         self,
         *,
@@ -208,8 +258,9 @@ class BatchSegmentTranslator:
         previous_context: str | None = None,
         strict_terms: dict[str, str] | None = None,
         strict_dnt: list[str] | None = None,
+        stream: bool = False,
     ) -> tuple[dict[int, str], str, str, bool, int, int]:
-        """Translate one batch of `(idx, text)` using `<seg id="idx">...</seg>` XML protocol."""
+        """Dịch một lô `(idx, text)` theo dạng XML `<seg id="idx">...</seg>`."""
         target_label = LANG_LABELS.get(target_lang, target_lang)
         batch_instruction = (
             "ĐỊNH DẠNG ĐẦU RA BẮT BUỘC CHO DỊCH TÀI LIỆU:\n"
@@ -218,18 +269,8 @@ class BatchSegmentTranslator:
             "- KHÔNG gộp thẻ, KHÔNG bỏ sót thẻ nào, KHÔNG thêm bất kỳ lời dẫn hay giải thích nào ngoài các thẻ `<seg>`.\n"
             "- Nếu bên trong đoạn có thẻ định dạng inline như `<r0>...</r0>`, `<r1>...</r1>`, hãy giữ nguyên cặp thẻ đó bao quanh từ tương ứng sau khi dịch."
         )
-        # The instruction goes in the system prompt only: `text` must hold nothing but source content.
+        # Lời dặn chỉ nằm trong system prompt: `text` chỉ được chứa nội dung gốc.
         full_user = "\n".join(f'<seg id="{idx}">{txt}</seg>' for idx, txt in batch)
-
-        # Reuse service's privacy-enforced fallback executor via a thin wrapper prompt
-        candidates = self.service.router.assert_safe_candidates(decision)
-        if not candidates:
-            scope = "internal" if decision.is_private else "available"
-            raise AllProvidersFailedError(
-                f"No {scope} providers available.",
-                is_private=decision.is_private,
-                errors=["no_healthy_candidates"],
-            )
 
         provider_req = ProviderRequest(
             text=full_user,
@@ -240,44 +281,28 @@ class BatchSegmentTranslator:
             previous_context=previous_context,
             retry_note=batch_instruction,
             preferred_model=preferred_model if decision.is_private else None,
-            # Used when the provider falls back to TranslateGemma, which ignores the glossary prompt
+            # Dùng khi phải chuyển sang TranslateGemma, model này không đọc bảng thuật ngữ trong prompt
             strict_terms=strict_terms or {},
             strict_dnt=strict_dnt or [],
         )
 
-        errors: list[str] = []
-        causes: list[tuple[str, str]] = []
-        for p_idx, provider in enumerate(candidates):
-            if decision.is_private and not provider.is_internal:
-                continue
-            breaker = self.service.router.get_breaker(provider.name)
-            try:
-                res = await provider.translate(provider_req)
-                breaker.record_success()
-                parsed: dict[int, str] = {}
-                for match in _SEG_TAG_RE.finditer(res.translated_text):
-                    seg_id = int(match.group(1))
-                    seg_val = match.group(2).strip()
-                    parsed[seg_id] = seg_val
-                return (
-                    parsed,
-                    res.provider_name,
-                    res.model_name,
-                    p_idx > 0,
-                    res.input_tokens,
-                    res.output_tokens,
-                )
-            except Exception as exc:
-                breaker.record_failure()
-                errors.append(f"{provider.name}:{exc}")
-                causes.append((provider.name, getattr(exc, "reason", "unknown")))
-                continue
+        async def _send(provider: TranslationProvider) -> ProviderResult:
+            if stream and provider.supports_streaming:
+                return await self._stream_batch(provider, provider_req)
+            return await provider.translate(provider_req)
 
-        raise AllProvidersFailedError(
-            "All permitted translation providers failed during document batch.",
-            is_private=decision.is_private,
-            errors=errors,
-            causes=causes,
+        answer = await ProviderAttempts(self.service.router, decision).call(_send)
+        parsed = {
+            int(match.group(1)): match.group(2).strip()
+            for match in _SEG_TAG_RE.finditer(answer.result.translated_text)
+        }
+        return (
+            parsed,
+            answer.result.provider_name,
+            answer.result.model_name,
+            answer.fallback_triggered,
+            answer.result.input_tokens,
+            answer.result.output_tokens,
         )
 
     @_explain_document_lock
@@ -285,32 +310,28 @@ class BatchSegmentTranslator:
         self,
         segments: list[str],
         *,
-        source_lang: SourceLang = "auto",
-        target_lang: TargetLang = "vi",
-        mode: TranslationMode = "public",
-        internal_model: str | None = None,
-        tone: str | None = None,
-        is_confidential: bool = False,
-        glossary: dict[str, str] | None = None,
-        do_not_translate: list[str] | None = None,
+        options: TranslationOptions | None = None,
         progress_cb: ProgressCallback | None = None,
+        segment_cb: SegmentCallback | None = None,
         context: DocumentContext | None = None,
     ) -> tuple[list[str], BatchTranslationStats]:
-        """Translate `segments` preserving 1-to-1 index correspondence.
+        """Dịch `segments`, mỗi đoạn vào ứng với đúng một đoạn ra.
 
-        Pass the same `context` for every part of a document that is translated part by part.
+        Truyền cùng một `context` cho mọi phần của tài liệu được dịch từng phần.
         """
+        options = options or TranslationOptions()
+        target_lang = options.target_lang
         plain_joined = "\n".join(
             _INLINE_TAG_STRIP_RE.sub("", s) for s in segments if s and s.strip()
         )
         language = context.language if context else None
         if language is None:
             document_text = context.text if context else plain_joined
-            language = resolve_source_language(document_text or plain_joined or "Hello", source_lang)
+            language = resolve_source_language(document_text or plain_joined or "Hello", options.source_lang)
             if context:
                 context.language = language
         detected_lang, actual_lang, lang_mismatch = language
-        effective_tone = (tone or "").strip() or self.service.settings.default_tone
+        effective_tone = (options.tone or "").strip() or self.service.settings.default_tone
         effective_base = (
             self.service.base_glossary
             if target_lang == "vi"
@@ -319,27 +340,27 @@ class BatchSegmentTranslator:
                 do_not_translate=self.service.base_glossary.do_not_translate,
             )
         )
-        academic = is_academic(tone, target_lang)
-        effective_base = with_academic_terms(effective_base, tone, target_lang)
+        academic = is_academic(options.tone, target_lang)
+        effective_base = with_academic_terms(effective_base, options.tone, target_lang)
         merged_glossary = effective_base.merge(
-            extra_terms=glossary or {},
-            extra_dnt=do_not_translate or [],
+            extra_terms=options.glossary,
+            extra_dnt=options.do_not_translate,
         )
         allowed_terms = list(merged_glossary.do_not_translate) + list(
             merged_glossary.terms.values()
         )
 
-        # Whole-document privacy firewall check upfront!
+        # Kiểm tra riêng tư của cả tài liệu ngay từ đầu!
         if context and not context.history:
             whole = self.service.router.route(
-                text=context.text, mode=mode, is_confidential=is_confidential
+                text=context.text, mode=options.mode, is_confidential=options.is_confidential
             )
             context.private = whole.is_private
             context.pii_types = list(whole.pii_scan.pii_types)
         decision = self.service.router.route(
             text=plain_joined,
-            mode=mode,
-            is_confidential=is_confidential or bool(context and context.private),
+            mode=options.mode,
+            is_confidential=options.is_confidential or bool(context and context.private),
         )
         pii_types = list(decision.pii_scan.pii_types)
         if context:
@@ -348,13 +369,12 @@ class BatchSegmentTranslator:
             context.pii_types = pii_types
         effective_mode: TranslationMode = "internal" if decision.is_private else "public"
         effective_internal_model = (
-            self.service.resolve_internal_model(internal_model, tone)
+            self.service.resolve_internal_model(options.internal_model, options.tone)
             if decision.is_private
             else None
         )
-        model_hint = effective_internal_model or ""
 
-        # Deduplicate translatable segments while remembering original positions
+        # Bỏ các đoạn trùng nhau nhưng nhớ vị trí ban đầu
         unique_list: list[str] = []
         unique_index_of: dict[str, int] = {}
         segment_to_unique: list[int | None] = []
@@ -394,6 +414,17 @@ class BatchSegmentTranslator:
         translated_unique: dict[int, str] = {}
         pending: list[tuple[int, str]] = []
 
+        def _cache_key(text: str, lang: DetectedLang) -> str:
+            return build_cache_key(
+                text=text,
+                source_lang=lang,
+                target_lang=target_lang,
+                tone=effective_tone,
+                glossary_version=merged_glossary.version,
+                privacy_level=decision.privacy_level,
+                model_hint=effective_internal_model or "",
+            )
+
         def _segment_request(text: str, lang: DetectedLang, context: str = "") -> TranslateRequest:
             return TranslateRequest(
                 text=text,
@@ -403,12 +434,12 @@ class BatchSegmentTranslator:
                 internal_model=effective_internal_model,
                 tone=effective_tone,
                 is_confidential=decision.is_private,
-                glossary=glossary or {},
-                do_not_translate=do_not_translate or [],
+                glossary=options.glossary,
+                do_not_translate=options.do_not_translate,
                 document_context=context,
             )
 
-        # The start of a paper (title, authors, abstract) tells the model what every batch is about
+        # Phần đầu bài báo (tên bài, tác giả, tóm tắt) cho model biết các lô đang nói về gì
         paper_start = ""
         reference_unique: set[int] = set()
         earlier = [h.strip() for h in history if is_translatable_segment(h)]
@@ -432,6 +463,37 @@ class BatchSegmentTranslator:
                     if is_english_label(_INLINE_TAG_STRIP_RE.sub("", u_text)):
                         translated_unique.setdefault(u_idx, u_text)
 
+        positions: dict[int | None, list[int]] = {}
+        for position, u_idx in enumerate(segment_to_unique):
+            positions.setdefault(u_idx, []).append(position)
+
+        def _show(u_idx: int, text: str) -> None:
+            if segment_cb is None:
+                return
+            for position in positions.get(u_idx, []):
+                segment_cb(position, _keep_outer_space(segments[position], text))
+
+        def _checked(src_seg: str, candidate: str, lang: DetectedLang) -> str:
+            """Trả về bản dịch đã làm sạch, hoặc "" nếu phải dịch lại đoạn này."""
+            cleaned = clean_translation_output(candidate, source_text=src_seg) if candidate else ""
+            if not cleaned:
+                return ""
+            plain_cleaned = _INLINE_TAG_STRIP_RE.sub("", cleaned)
+            plain_src = _INLINE_TAG_STRIP_RE.sub("", src_seg)
+            leaks = find_leaked_source_segments(
+                plain_cleaned,
+                source_lang=lang,
+                target_lang=target_lang,
+                allowed_terms=allowed_terms,
+            )
+            unfaithful = lang != target_lang and bool(
+                find_untranslated_lines(plain_src, plain_cleaned, allowed_terms=allowed_terms)
+                or looks_truncated(plain_src, plain_cleaned, target_lang=target_lang)
+                or has_broken_formulas(plain_src, plain_cleaned)
+                or (academic and missing_numbers(plain_src, plain_cleaned))
+            )
+            return "" if leaks or unfaithful else cleaned
+
         def _context_for(u_idx: int) -> str:
             position = len(earlier) + u_idx
             recent = "\n".join(running_text[max(0, position - 2) : position])[-600:]
@@ -440,12 +502,12 @@ class BatchSegmentTranslator:
             return recent
 
         if context:
-            # Running headers and repeated labels read the same on every page
+            # Đầu trang và nhãn lặp lại thì trang nào cũng giống nhau
             for u_idx, u_text in enumerate(unique_list):
                 if u_idx not in reference_unique and u_text in context.translations:
                     translated_unique.setdefault(u_idx, context.translations[u_text])
 
-        # Each segment keeps its own source language; the document language only settles unclear ones
+        # Mỗi đoạn giữ ngôn ngữ nguồn riêng; ngôn ngữ của tài liệu chỉ dùng cho đoạn không rõ
         segment_langs: list[DetectedLang] = []
         mixed_segments: set[int] = set()
         for u_idx, u_text in enumerate(unique_list):
@@ -464,20 +526,11 @@ class BatchSegmentTranslator:
                 else:
                     segment_langs[u_idx] = detected_lang
 
-        # Step 1: Check Translation Memory cache for each unique segment
+        # Bước 1: tra bộ nhớ dịch cho từng đoạn
         for u_idx, u_text in enumerate(unique_list):
             if u_idx in translated_unique:
                 continue
-            c_key = build_cache_key(
-                text=u_text,
-                source_lang=segment_langs[u_idx],
-                target_lang=target_lang,
-                tone=effective_tone,
-                glossary_version=merged_glossary.version,
-                privacy_level=decision.privacy_level,
-                model_hint=model_hint,
-            )
-            cached = await self.service.cache.get(c_key)
+            cached = await self.service.cache.get(_cache_key(u_text, segment_langs[u_idx]))
             if cached is not None:
                 translated_unique[u_idx] = cached.translated_text
                 stats.cache_hits += 1
@@ -488,9 +541,14 @@ class BatchSegmentTranslator:
 
         total_unique = len(unique_list)
         done_count = len(translated_unique)
+        if segment_cb is not None:
+            for position in positions.get(None, []):
+                segment_cb(position, segments[position])
+        for u_idx, text in translated_unique.items():
+            _show(u_idx, text)
         await self._notify(progress_cb, done_count, total_unique, "translating")
 
-        # Determine if primary candidate is a dedicated TranslateGemma model
+        # Xem model được ưu tiên có phải TranslateGemma không
         candidates = self.service.router.assert_safe_candidates(decision)
         primary_resolved_model = ""
         if candidates:
@@ -506,59 +564,75 @@ class BatchSegmentTranslator:
             and is_translategemma_model(primary_resolved_model)
         )
 
-        if use_native_single_segment and pending:
-            # Dedicated TranslateGemma path: skip `<seg>` XML batching and `<rN>` tags so
-            # TranslateGemma receives 100% pure single-turn text payloads concurrently.
+        group_size = LIVE_GROUP_SIZE if segment_cb is not None else max(1, len(pending))
+        groups = [pending[i : i + group_size] for i in range(0, len(pending), group_size)]
+
+        if use_native_single_segment and groups:
+            # Đường riêng cho TranslateGemma: gửi chữ thuần, không có thẻ `<seg>` hay `<rN>`.
+            # Từ in đậm được đánh dấu `**như thế này**`, model sẽ tự giữ lại.
             sem = asyncio.Semaphore(4)
 
             async def _translate_one_tg(u_idx: int, raw_seg: str) -> None:
                 nonlocal done_count
-                clean_src = _INLINE_TAG_STRIP_RE.sub("", raw_seg).strip()
+                marked, tag_numbers = to_markdown(raw_seg)
+                clean_src = marked.strip()
                 async with sem:
                     single_resp = await self.service.translate(
                         _segment_request(clean_src or raw_seg, segment_langs[u_idx])
                     )
-                translated_unique[u_idx] = single_resp.translated_text
-                stats.provider_used = single_resp.provider_used
-                stats.model_used = single_resp.model_used
-                stats.fallback_triggered = (
-                    stats.fallback_triggered or single_resp.fallback_triggered
+                translated_unique[u_idx] = from_markdown(
+                    single_resp.translated_text, tag_numbers, clean_src
                 )
-                stats.input_tokens += single_resp.input_tokens
-                stats.output_tokens += single_resp.output_tokens
+                stats.add_call(
+                    single_resp.provider_used,
+                    single_resp.model_used,
+                    single_resp.fallback_triggered,
+                    single_resp.input_tokens,
+                    single_resp.output_tokens,
+                )
                 done_count += 1
                 await self._notify(progress_cb, done_count, total_unique, "translating")
 
-            await asyncio.gather(*(_translate_one_tg(i, s) for i, s in pending))
-            pending = []
+            for group in groups:
+                await asyncio.gather(*(_translate_one_tg(i, s) for i, s in group))
+                for u_idx, _ in group:
+                    _show(u_idx, translated_unique[u_idx])
+            groups = []
 
-        # Step 2: Batch translate remaining segments (for Qwen3 / Gemini / mock)
-        by_lang: dict[DetectedLang, list[tuple[int, str]]] = {}
-        for item in pending:
-            by_lang.setdefault(segment_langs[item[0]], []).append(item)
-        batches = [
-            (lang, batch)
-            for lang, items in by_lang.items()
-            for batch in self._build_batches(
-                items,
-                # Hosted models handle whole paragraphs of a paper in one batch
-                is_cjk=(lang in CJK_LANGS or target_lang in CJK_LANGS)
-                and not (academic and not decision.is_private),
-            )
-        ]
+        # Bước 2: dịch theo lô các đoạn còn lại (Qwen3 / Gemini / giả lập)
+        # Mỗi lô chỉ có một ngôn ngữ nguồn; lô cuối của nhóm còn kèm danh sách đoạn cần hiện
+        batches: list[tuple[DetectedLang, list[tuple[int, str]], list[int]]] = []
+        for group in groups:
+            by_lang: dict[DetectedLang, list[tuple[int, str]]] = {}
+            for item in group:
+                by_lang.setdefault(segment_langs[item[0]], []).append(item)
+            group_batches = [
+                (lang, batch)
+                for lang, items in by_lang.items()
+                for batch in self._build_batches(
+                    items,
+                    # Model trên mạng xử lý được cả đoạn dài của bài báo trong một lô
+                    is_cjk=(lang in CJK_LANGS or target_lang in CJK_LANGS)
+                    and not (academic and not decision.is_private),
+                )
+            ]
+            for n, (lang, batch) in enumerate(group_batches, start=1):
+                finished = [u for u, _ in group] if n == len(group_batches) else []
+                batches.append((lang, batch, finished))
 
-        for batch_lang, batch in batches:
+        for batch_lang, batch, finished in batches:
             batch_context = _context_for(batch[0][0])
             batch_plain = "\n".join(_INLINE_TAG_STRIP_RE.sub("", t) for _, t in batch)
             glossary_match = merged_glossary.filter_for_text(batch_plain)
 
             strict_terms, strict_dnt = self.service._build_strict_glossary_payload(
-                glossary_match, do_not_translate or []
+                glossary_match, options.do_not_translate
             )
 
             parsed_map: dict[int, str] = {}
-            if len(batch) > 1:
-                parsed_map, prov_name, mod_name, fb, in_tok, out_tok = (
+            # Lời dặn giữ thẻ chỉ có trong prompt dịch theo lô
+            if len(batch) > 1 or _INLINE_TAG_STRIP_RE.search(batch[0][1]):
+                parsed_map, *usage = (
                     await self._call_batch_provider(
                         batch=batch,
                         decision=decision,
@@ -570,57 +644,18 @@ class BatchSegmentTranslator:
                         strict_dnt=strict_dnt,
                         glossary_section=glossary_match.format_prompt_section(),
                         preferred_model=effective_internal_model,
+                        stream=segment_cb is not None,
                     )
                 )
-                stats.provider_used = prov_name
-                stats.model_used = mod_name
-                stats.fallback_triggered = stats.fallback_triggered or fb
-                stats.input_tokens += in_tok
-                stats.output_tokens += out_tok
+                stats.add_call(*usage)
 
-            # Validate every item in batch; fallback individually if missing or leaked script
+            # Kiểm tra từng đoạn của lô; đoạn thiếu hoặc còn sót chữ gốc thì dịch lại riêng
             for u_idx, src_seg in batch:
-                candidate = parsed_map.get(u_idx, "")
-                cleaned = (
-                    clean_translation_output(candidate, source_text=src_seg)
-                    if candidate
-                    else ""
-                )
-                plain_cleaned = _INLINE_TAG_STRIP_RE.sub("", cleaned)
-                leaks = (
-                    find_leaked_source_segments(
-                        plain_cleaned,
-                        source_lang=batch_lang,
-                        target_lang=target_lang,
-                        allowed_terms=allowed_terms,
-                    )
-                    if cleaned
-                    else []
-                )
-
-                plain_src = _INLINE_TAG_STRIP_RE.sub("", src_seg)
-                unfaithful = batch_lang != target_lang and bool(
-                    find_untranslated_lines(
-                        plain_src, plain_cleaned, allowed_terms=allowed_terms
-                    )
-                    or looks_truncated(plain_src, plain_cleaned, target_lang=target_lang)
-                    or has_broken_formulas(plain_src, plain_cleaned)
-                    or (academic and missing_numbers(plain_src, plain_cleaned))
-                )
-
-                if cleaned and not leaks and not unfaithful and u_idx not in mixed_segments:
+                cleaned = _checked(src_seg, parsed_map.get(u_idx, ""), batch_lang)
+                if cleaned and u_idx not in mixed_segments:
                     translated_unique[u_idx] = cleaned
-                    c_key = build_cache_key(
-                        text=src_seg,
-                        source_lang=batch_lang,
-                        target_lang=target_lang,
-                        tone=effective_tone,
-                        glossary_version=merged_glossary.version,
-                        privacy_level=decision.privacy_level,
-                        model_hint=model_hint,
-                    )
                     await self.service.cache.set(
-                        c_key,
+                        _cache_key(src_seg, batch_lang),
                         CachedTranslation(
                             translated_text=cleaned,
                             provider_used=stats.provider_used or "llm",
@@ -629,21 +664,24 @@ class BatchSegmentTranslator:
                         ),
                     )
                 else:
-                    # Per-segment fallback using full TranslationService (includes 2-stage leak repair)
+                    # Dịch lại riêng từng đoạn qua TranslationService (có sửa chữ sót 2 bước)
                     single_resp = await self.service.translate(
                         _segment_request(src_seg, batch_lang, _context_for(u_idx))
                     )
                     translated_unique[u_idx] = single_resp.translated_text
-                    stats.provider_used = single_resp.provider_used
-                    stats.model_used = single_resp.model_used
-                    stats.fallback_triggered = (
-                        stats.fallback_triggered or single_resp.fallback_triggered
+                    stats.add_call(
+                        single_resp.provider_used,
+                        single_resp.model_used,
+                        single_resp.fallback_triggered,
+                        single_resp.input_tokens,
+                        single_resp.output_tokens,
                     )
-                    stats.input_tokens += single_resp.input_tokens
-                    stats.output_tokens += single_resp.output_tokens
 
                 done_count += 1
                 await self._notify(progress_cb, done_count, total_unique, "translating")
+
+            for u_idx in finished:
+                _show(u_idx, translated_unique[u_idx])
 
         if context:
             context.translations.update(
@@ -652,7 +690,7 @@ class BatchSegmentTranslator:
                 if u not in reference_unique
             )
 
-        # Step 3: Reconstruct 1-to-1 translated list preserving leading/trailing whitespace
+        # Bước 3: ghép lại danh sách theo đúng thứ tự, giữ khoảng trắng đầu và cuối
         final_segments: list[str] = []
         for idx, orig in enumerate(segments):
             u_idx = segment_to_unique[idx]
@@ -660,9 +698,7 @@ class BatchSegmentTranslator:
                 final_segments.append(orig)
                 continue
             translated_core = translated_unique.get(u_idx, orig.strip())
-            leading_ws = orig[: len(orig) - len(orig.lstrip())]
-            trailing_ws = orig[len(orig.rstrip()) :]
-            final_segments.append(f"{leading_ws}{translated_core}{trailing_ws}")
+            final_segments.append(_keep_outer_space(orig, translated_core))
 
         if academic:
             body_ids = [

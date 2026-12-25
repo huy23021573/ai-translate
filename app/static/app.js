@@ -80,7 +80,7 @@
     metaLatency: $("metaLatency"),
     metaCache: $("metaCache"),
     glossaryAppliedBar: $("glossaryAppliedBar"),
-    // Document Upload & Progress
+    // Tải tài liệu lên và tiến độ
     docFileInput: $("docFileInput"),
     docUploadCard: $("docUploadCard"),
     docDropzone: $("docDropzone"),
@@ -97,7 +97,7 @@
     docCancelBtn: $("docCancelBtn"),
     docTranslateBtn: $("docTranslateBtn"),
     docTranslateBtnLabel: $("docTranslateBtnLabel"),
-    // Side-by-Side Document Comparison
+    // Đối chiếu tài liệu song song
     docCompareView: $("docCompareView"),
     cmpExtBadge: $("cmpExtBadge"),
     cmpOrigName: $("cmpOrigName"),
@@ -126,26 +126,26 @@
   };
 
   let state = {
-    activeTab: "text", // "text" | "doc"
+    activeTab: "text", // "text" (văn bản) hoặc "doc" (tài liệu)
     translatedText: "",
     lastDetectedLang: null,
     isTranslating: false,
     abortController: null,
-    // Document state
+    // Trạng thái của tài liệu
     selectedFile: null,
     isDocTranslating: false,
     activeJobId: null,
     docDownload: null,
     docWord: null,
     pollTimer: null,
-    docStream: null, // EventSource of the running job
-    liveJobId: null, // Job whose pages are shown while it is still running
-    pdfZoom: 100, // percentage: 60..180
+    docStream: null, // EventSource của tiến trình đang chạy
+    liveJobId: null, // Tiến trình đang hiện dần từng trang khi chưa dịch xong
+    pdfZoom: 100, // phần trăm: 60..180
     docType: "pdf",
     isSyncingScroll: false,
   };
 
-  // --- Theme ---
+  // --- Giao diện sáng / tối ---
   function applyTheme(theme) {
     document.documentElement.setAttribute("data-theme", theme);
     el.themeBtn.textContent = theme === "dark" ? "☀️" : "🌙";
@@ -175,7 +175,7 @@
     return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
   }
 
-  // --- Tab Switching (Text vs Document) ---
+  // --- Chuyển thẻ (Văn bản / Tài liệu) ---
   function setActiveTab(tab) {
     state.activeTab = tab === "doc" ? "doc" : "text";
     const isDoc = state.activeTab === "doc";
@@ -187,7 +187,7 @@
     el.docWorkspace.classList.toggle("hidden", !isDoc);
   }
 
-  // --- Language Pair & Mode Helpers ---
+  // --- Hàm phụ cho cặp ngôn ngữ và chế độ ---
   function isInternalMode() {
     return el.internalModeCheck.checked;
   }
@@ -465,7 +465,7 @@
     }
   }
 
-  // --- Glossary & Options Helpers ---
+  // --- Hàm phụ cho thuật ngữ và tùy chọn ---
   function updateGlossaryBadge() {
     let count = 0;
     el.glossaryRows.querySelectorAll(".glossary-row").forEach((row) => {
@@ -539,7 +539,7 @@
     };
   }
 
-  // --- History (localStorage, skips private/PII) ---
+  // --- Lịch sử (localStorage, bỏ qua nội dung riêng tư) ---
   function loadHistory() {
     try {
       return JSON.parse(localStorage.getItem(STORAGE_HISTORY_KEY) || "[]");
@@ -593,7 +593,7 @@
     });
   }
 
-  // --- Text SSE Streaming Translation ---
+  // --- Dịch văn bản và hiện dần qua SSE ---
   async function translateStream(payload, signal) {
     const res = await fetch("/v1/translate/stream", {
       method: "POST",
@@ -607,7 +607,7 @@
         const err = await res.json();
         msg = err.detail?.message || err.detail || msg;
       } catch {
-        // ignore
+        // bỏ qua
       }
       throw new Error(msg);
     }
@@ -712,7 +712,7 @@
     }
   }
 
-  // --- Side-by-Side Document Comparison Renderer ---
+  // --- Vẽ phần đối chiếu tài liệu song song ---
   function highlightMatchingSeg(segId, active) {
     if (!segId) return;
     document
@@ -764,6 +764,7 @@
     img.alt = `${side} page ${pNum}`;
     img.src = `/v1/translate/document/${encodeURIComponent(jobId)}/page/${side}/${pNum}`;
     sheet.appendChild(img);
+    return img;
   }
 
   function addPdfPageBoxes(sheet, side, boxes) {
@@ -781,7 +782,7 @@
     });
   }
 
-  // With `waiting`, translated pages start empty and are filled by `showTranslatedPage`.
+  // Khi có `waiting`, trang dịch lúc đầu để trống rồi `showTranslatedPage` điền vào.
   function renderPdfVisualComparison(jobId, pdfPages, waiting = false) {
     el.cmpLeftViewport.innerHTML = "";
     el.cmpRightViewport.innerHTML = "";
@@ -825,18 +826,80 @@
       viewport.querySelector(`.pdf-page-sheet[data-page="${Number(page.page_number)}"]`);
     const right = find(el.cmpRightViewport);
     const left = find(el.cmpLeftViewport);
-    const wait = right && right.querySelector(".pdf-page-wait");
-    if (!wait) return; // Already shown
-    wait.remove();
-    addPdfPageImage(right, jobId, "translated", page.page_number);
+    const draft = right && right.querySelector(".pdf-page-wait, .pdf-page-draft");
+    if (!draft || right.dataset.done) return; // Đã hiện rồi
+    right.dataset.done = "1";
+    const img = addPdfPageImage(right, jobId, "translated", page.page_number);
+    if (draft.classList.contains("pdf-page-draft")) {
+      // Giữ các khối đã dịch trên màn hình cho đến khi trang hoàn chỉnh tải xong
+      img.addEventListener("load", () => draft.remove());
+    } else {
+      draft.remove();
+    }
     addPdfPageBoxes(right, "translated", page.boxes);
     if (left) addPdfPageBoxes(left, "original", page.boxes);
   }
 
+  function placeOnPage(node, rect) {
+    ["left", "top", "width", "height"].forEach((side, i) => {
+      node.style[side] = `${(rect[i] * 100).toFixed(2)}%`;
+    });
+  }
+
+  // Đặt các khối đã dịch lên trang trống cho đến khi trang hoàn chỉnh thay vào.
+  function showTranslatedBlocks(blocks) {
+    blocks.forEach((block) => {
+      const pNum = Number(block.page_number);
+      const sheet = el.cmpRightViewport.querySelector(`.pdf-page-sheet[data-page="${pNum}"]`);
+      if (!sheet || sheet.dataset.done) return;
+      let draft = sheet.querySelector(".pdf-page-draft");
+      if (!draft) {
+        const wait = sheet.querySelector(".pdf-page-wait");
+        if (wait) wait.remove();
+        draft = document.createElement("div");
+        draft.className = "pdf-page-draft";
+        sheet.appendChild(draft);
+      }
+      const key = block.cover.join(",");
+      draft.querySelectorAll("[data-block]").forEach((old) => {
+        if (old.dataset.block === key) old.remove(); // Bản dịch đã được sửa lại
+      });
+
+      const text = document.createElement("div");
+      text.className = "pdf-draft-text";
+      text.dataset.block = key;
+      (block.pieces || [[block.text, false]]).forEach(([words, isBold]) => {
+        const piece = document.createElement(isBold ? "b" : "span");
+        piece.textContent = words;
+        text.appendChild(piece);
+      });
+      text.style.fontWeight = block.bold ? "700" : "400";
+      text.style.fontStyle = block.italic ? "italic" : "normal";
+      text.style.textAlign = block.align || "left";
+      placeOnPage(text, block.rect);
+      draft.appendChild(text);
+
+      // `cqw` tính theo chiều rộng trang, nên chữ giữ đúng tỉ lệ khi phóng to
+      let size = block.font_size * 100;
+      const smallest = size * 0.5;
+      text.style.fontSize = `${size}cqw`;
+      while (size > smallest && text.scrollHeight > text.clientHeight + 1) {
+        size *= 0.94;
+        text.style.fontSize = `${size}cqw`;
+      }
+    });
+    labelWaitingPages("Đang dịch trang này...", "Chờ dịch");
+  }
+
   function labelWaitingPages(currentText, laterText) {
+    // Trang đang dịch có thể đã hiện những khối đầu tiên
+    const hasDraft = el.cmpRightViewport.querySelector(
+      ".pdf-page-sheet:not([data-done]) .pdf-page-draft"
+    );
     el.cmpRightViewport.querySelectorAll(".pdf-page-wait").forEach((wait, idx) => {
-      wait.classList.toggle("is-current", idx === 0 && currentText !== laterText);
-      wait.textContent = idx === 0 ? currentText : laterText;
+      const isCurrent = idx === 0 && !hasDraft;
+      wait.classList.toggle("is-current", isCurrent && currentText !== laterText);
+      wait.textContent = isCurrent ? currentText : laterText;
     });
   }
 
@@ -932,14 +995,14 @@
     return res.blob();
   }
 
-  // Fetch the file as soon as it is ready so it stays downloadable after the server drops the job.
+  // Tải file về ngay khi xong để vẫn lưu được sau khi máy chủ xóa tiến trình.
   function prepareDocDownload(link, url, filename) {
     link.href = url;
     link.setAttribute("download", filename);
     const entry = { url, filename, blob: null, pending: null };
     entry.pending = fetchTranslatedFile(url)
       .then((blob) => { entry.blob = blob; })
-      .catch(() => { /* retried on click */ });
+      .catch(() => { /* bấm nút tải thì thử lại */ });
     return entry;
   }
 
@@ -966,9 +1029,9 @@
     }
   }
 
-  // Open the side-by-side view right away; translated parts are filled in as they arrive.
+  // Mở phần đối chiếu ngay; phần nào dịch xong thì điền vào phần đó.
   function openLiveComparison(jobId, layout) {
-    if (state.liveJobId === jobId) return; // Reconnected
+    if (state.liveJobId === jobId) return; // Vừa kết nối lại
     state.liveJobId = jobId;
     const isPdf = Array.isArray(layout.pdf_pages);
     state.docType = isPdf ? "pdf" : "docx";
@@ -980,7 +1043,7 @@
     el.cmpVisualPanes.classList.remove("hidden");
     el.cmpProgressBox.classList.remove("hidden");
     el.cmpZoomGroup.classList.toggle("hidden", !isPdf);
-    // Nothing to download until the whole file is ready
+    // Chưa có gì để tải về cho đến khi cả file xong
     el.docDownloadLink.classList.add("hidden");
     el.docWordLink.classList.add("hidden");
     el.cmpNewFileBtn.classList.add("hidden");
@@ -990,7 +1053,7 @@
     el.cmpExtBadge.className = `ext-pill ${state.docType}`;
     el.cmpOrigName.textContent = state.selectedFile ? state.selectedFile.name : "";
     el.cmpOutName.textContent = tgtName;
-    // A public job may still be locked to the internal server, which is only known at the end
+    // Chế độ public vẫn có thể bị khóa vào máy chủ nội bộ, đến cuối mới biết chắc
     el.cmpModeBadge.textContent = "Nội bộ";
     el.cmpModeBadge.className = "meta-chip private" + (isInternalMode() ? "" : " hidden");
     el.cmpMetaSub.textContent = "";
@@ -1024,7 +1087,7 @@
   }
 
   async function openDocumentComparison(job) {
-    // The pages are already on screen: only the header, downloads and notices are missing
+    // Các trang đã hiện sẵn: chỉ còn thiếu tiêu đề, nút tải và thông báo
     const isLive = state.liveJobId === job.job_id;
     const res = await fetch(`/v1/translate/document/${encodeURIComponent(job.job_id)}/comparison`);
     if (!res.ok) {
@@ -1040,7 +1103,7 @@
     el.docDownloadLink.classList.remove("hidden");
     el.cmpNewFileBtn.classList.remove("hidden");
 
-    // Update top header bar (NO auto-download!)
+    // Cập nhật thanh tiêu đề (KHÔNG tự tải file về!)
     el.docUploadCard.classList.add("hidden");
     el.docCompareView.classList.remove("hidden");
     el.cmpVisualPanes.classList.remove("hidden");
@@ -1082,7 +1145,7 @@
         )
       : null;
 
-    // Alerts (mismatch / PII / fallback)
+    // Thông báo (chọn nhầm ngôn ngữ / dữ liệu cá nhân / dự phòng)
     el.cmpAlertStack.innerHTML = "";
     renderMismatchAlert(job, el.cmpAlertStack, runDocumentTranslation);
     if (isPriv && state.lastDocRequestedInternalModel) {
@@ -1118,7 +1181,7 @@
     }
   }
 
-  // --- Document Upload & Live Translation Workflow ---
+  // --- Tải tài liệu lên và dịch trực tiếp ---
   function clearDocPolling() {
     if (state.pollTimer) {
       clearTimeout(state.pollTimer);
@@ -1211,7 +1274,7 @@
       el.docProgressLabel.textContent = "Đang phân tích cấu trúc & bố cục tài liệu...";
     } else if (job.status === "translating") {
       if (job.page_count > 0) {
-        el.docProgressLabel.textContent = `Đã dịch ${job.pages_done}/${job.page_count} trang (${job.done_segments} khối văn bản) — xem được ngay các trang đã xong`;
+        el.docProgressLabel.textContent = `Đã dịch ${job.pages_done}/${job.page_count} trang (${job.done_segments} khối văn bản) — phần nào dịch xong sẽ hiện ngay`;
       } else if (job.total_segments > 0) {
         el.docProgressLabel.textContent = `Đang dịch các khối văn bản (${job.done_segments}/${job.total_segments})...`;
       } else {
@@ -1233,20 +1296,20 @@
     el.docProgressBox.classList.add("hidden");
     const hasFinishedParts =
       state.liveJobId === jobId &&
-      el.cmpRightViewport.querySelector('.pdf-page-img, .docx-block[data-seg-id]:not(.seg-waiting)');
+      el.cmpRightViewport.querySelector('.pdf-page-img, .pdf-draft-text, .docx-block[data-seg-id]:not(.seg-waiting)');
     if (!hasFinishedParts) {
       closeLiveComparison();
       addAlert("error", messageHtml, el.docAlertStack);
       return;
     }
-    // Keep what is already translated on screen
+    // Giữ lại phần đã dịch trên màn hình
     el.cmpProgressBox.classList.add("hidden");
     el.cmpNewFileBtn.classList.remove("hidden");
     labelWaitingPages("Chưa dịch", "Chưa dịch");
     addAlert("error", `${messageHtml} Các phần đã dịch xong vẫn được giữ lại bên dưới.`, el.cmpAlertStack);
   }
 
-  // Update the screen for the current job state. Returns true when the job is over.
+  // Cập nhật màn hình theo trạng thái tiến trình. Trả về true khi tiến trình đã kết thúc.
   async function applyDocJobStatus(job) {
     updateDocProgressUI(job);
     if (job.status === "completed") {
@@ -1274,7 +1337,7 @@
     return false;
   }
 
-  // Server-Sent Events: each finished page is shown at once instead of waiting for the whole file.
+  // Server-Sent Events: trang nào xong thì hiện ngay, không đợi cả file.
   function watchDocumentJob(jobId) {
     if (!window.EventSource) {
       pollDocumentJob(jobId);
@@ -1291,6 +1354,7 @@
       showTranslatedPage(jobId, page);
       labelWaitingPages("Đang dịch trang này...", "Chờ dịch");
     });
+    on("blocks", (data) => showTranslatedBlocks(data.items || []));
     on("segments", (data) => showTranslatedSegments(data.items || []));
     on("status", (job) => {
       applyDocJobStatus(job).catch((err) =>
@@ -1298,7 +1362,7 @@
       );
     });
     stream.onerror = () => {
-      // The browser reconnects by itself; a closed stream means the server refused it
+      // Trình duyệt tự kết nối lại; luồng bị đóng hẳn nghĩa là máy chủ đã từ chối
       if (stream.readyState === EventSource.CLOSED && state.docStream === stream) {
         state.docStream = null;
         pollDocumentJob(jobId);
@@ -1325,7 +1389,7 @@
     if (!state.selectedFile || state.isDocTranslating) return;
     clearDocPolling();
 
-    // Progress card until the page layout is known
+    // Hiện thẻ tiến độ cho đến khi biết bố cục trang
     closeLiveComparison();
     el.docDropzone.classList.add("hidden");
     el.docActiveView.classList.remove("hidden");
@@ -1361,7 +1425,7 @@
           const err = await res.json();
           msg = err.detail?.message || err.detail || msg;
         } catch {
-          // ignore
+          // bỏ qua
         }
         throw new Error(msg);
       }
@@ -1388,12 +1452,12 @@
       try {
         await fetch(`/v1/translate/document/${encodeURIComponent(jobId)}`, { method: "DELETE" });
       } catch {
-        // ignore
+        // bỏ qua
       }
     }
   }
 
-  // --- Synchronized Scrolling Between Left & Right Viewports (Always On) ---
+  // --- Cuộn đồng bộ hai bên trái và phải (luôn bật) ---
   function syncViewportScroll(sourceEl, targetEl) {
     if (state.isSyncingScroll) return;
     state.isSyncingScroll = true;
@@ -1413,7 +1477,7 @@
     });
   }
 
-  // --- Event Listeners ---
+  // --- Gắn sự kiện ---
   el.tabTextBtn.addEventListener("click", () => setActiveTab("text"));
   el.tabDocBtn.addEventListener("click", () => setActiveTab("doc"));
 
@@ -1446,7 +1510,7 @@
         .join("");
       syncInternalModeUI();
     } catch {
-      // Keep default options
+      // Giữ các tùy chọn mặc định
     }
   }
 
@@ -1508,11 +1572,11 @@
       el.copyBtn.textContent = "Đã sao chép";
       setTimeout(() => (el.copyBtn.textContent = prev), 1500);
     } catch {
-      // ignore
+      // bỏ qua
     }
   });
 
-  // Document Dropzone & Comparison Controls
+  // Vùng thả tài liệu và nút điều khiển phần đối chiếu
   el.docDropzone.addEventListener("click", () => el.docFileInput.click());
   el.docDropzone.addEventListener("keydown", (e) => {
     if (e.key === "Enter" || e.key === " ") {
@@ -1589,7 +1653,7 @@
     renderHistory();
   });
 
-  // --- Bootstrap ---
+  // --- Khởi động ---
   initTheme();
   syncInternalModeUI();
   loadInternalModelsFromServer();
