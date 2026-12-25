@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass, field
 from typing import Literal
+
+from app.providers.failure_message import describe_failure
 
 ProviderKind = Literal["internal_llm", "public_llm"]
 
@@ -20,20 +22,39 @@ class ProviderError(RuntimeError):
         provider_name: str,
         retryable: bool = True,
         status_code: int | None = None,
+        reason: str = "unknown",
     ) -> None:
         super().__init__(message)
         self.provider_name = provider_name
         self.retryable = retryable
         self.status_code = status_code
+        self.reason = reason
 
 
 class AllProvidersFailedError(RuntimeError):
     """Raised when every allowed provider in the routing chain fails."""
 
-    def __init__(self, message: str, *, is_private: bool, errors: list[str]) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        is_private: bool,
+        errors: list[str],
+        causes: list[tuple[str, str]] | None = None,
+        pii_types: Iterable[str] = (),
+    ) -> None:
         super().__init__(message)
         self.is_private = is_private
         self.errors = errors
+        self.causes = causes or []  # (provider_name, reason) of every failed call
+        self.pii_types = list(pii_types)
+
+    @property
+    def user_message(self) -> str:
+        """Vietnamese explanation that is safe to show in the UI."""
+        return describe_failure(
+            is_private=self.is_private, causes=self.causes, pii_types=self.pii_types
+        )
 
 
 @dataclass(slots=True)

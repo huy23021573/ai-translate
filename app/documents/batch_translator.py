@@ -11,6 +11,7 @@ Key guarantees:
 from __future__ import annotations
 
 import asyncio
+import functools
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -51,7 +52,7 @@ from app.pipeline.postprocess import (
 )
 from app.pipeline.service import TranslationService
 from app.prompts.translation_prompt import LANG_LABELS, is_translategemma_model
-from app.providers.base import AllProvidersFailedError, ProviderError, ProviderRequest
+from app.providers.base import AllProvidersFailedError, ProviderRequest
 from app.routing.router import RoutingDecision
 
 _SEG_TAG_RE = re.compile(r'<seg\s+id=["\']?(\d+)["\']?\s*>([\s\S]*?)</seg>', re.IGNORECASE)
@@ -130,6 +131,25 @@ class DocumentContext:
     history: list[str] = field(default_factory=list)
     translations: dict[str, str] = field(default_factory=dict)
     grounding_glossed: bool = False
+
+
+def _explain_document_lock(translate):
+    """Add the PII types found in the whole document to a failure.
+
+    Single segments are sent as already confidential, so their own errors do not know why.
+    """
+
+    @functools.wraps(translate)
+    async def wrapper(self, segments, **options):
+        try:
+            return await translate(self, segments, **options)
+        except AllProvidersFailedError as exc:
+            context = options.get("context")
+            if context is not None:
+                exc.pii_types = list(context.pii_types)
+            raise
+
+    return wrapper
 
 
 class BatchSegmentTranslator:
@@ -226,6 +246,7 @@ class BatchSegmentTranslator:
         )
 
         errors: list[str] = []
+        causes: list[tuple[str, str]] = []
         for p_idx, provider in enumerate(candidates):
             if decision.is_private and not provider.is_internal:
                 continue
@@ -246,17 +267,20 @@ class BatchSegmentTranslator:
                     res.input_tokens,
                     res.output_tokens,
                 )
-            except (ProviderError, Exception) as exc:
+            except Exception as exc:
                 breaker.record_failure()
                 errors.append(f"{provider.name}:{exc}")
+                causes.append((provider.name, getattr(exc, "reason", "unknown")))
                 continue
 
         raise AllProvidersFailedError(
             "All permitted translation providers failed during document batch.",
             is_private=decision.is_private,
             errors=errors,
+            causes=causes,
         )
 
+    @_explain_document_lock
     async def translate_segments(
         self,
         segments: list[str],

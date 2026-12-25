@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 
 from app.providers.base import ProviderError, ProviderResult, StreamDelta
+from app.providers.failure_message import reason_from_http_error, reason_from_status
 
 
 def _headers(api_key: str) -> dict[str, str]:
@@ -132,7 +133,9 @@ async def openai_compat_complete(
         data = response.json()
     except httpx.TimeoutException as exc:
         raise ProviderError(
-            f"Timeout calling {provider_name}: {exc}", provider_name=provider_name
+            f"Timeout calling {provider_name}: {exc}",
+            provider_name=provider_name,
+            reason=reason_from_http_error(exc),
         ) from exc
     except httpx.HTTPStatusError as exc:
         body_hint = ""
@@ -145,11 +148,13 @@ async def openai_compat_complete(
             provider_name=provider_name,
             retryable=exc.response.status_code >= 500 or exc.response.status_code == 429,
             status_code=exc.response.status_code,
+            reason=reason_from_status(exc.response.status_code, body_hint),
         ) from exc
     except Exception as exc:
         raise ProviderError(
             f"Request error on {provider_name}: {type(exc).__name__}",
             provider_name=provider_name,
+            reason=reason_from_http_error(exc),
         ) from exc
 
     choices = data.get("choices") or []
@@ -193,11 +198,14 @@ async def openai_compat_stream(
         payload.update(extra_body)
 
     think_filter = _ThinkTagFilter() if strip_think_tags else None
+    error_body = ""
 
     try:
         async with client.stream(
             "POST", _endpoint(base_url), headers=_headers(api_key), json=payload
         ) as response:
+            if response.is_error:
+                error_body = (await response.aread()).decode("utf-8", "replace")
             response.raise_for_status()
             async for line in response.aiter_lines():
                 if not line or not line.startswith("data:"):
@@ -234,16 +242,20 @@ async def openai_compat_stream(
                     yield StreamDelta(text=tail, done=False)
     except httpx.TimeoutException as exc:
         raise ProviderError(
-            f"Stream timeout on {provider_name}: {exc}", provider_name=provider_name
+            f"Stream timeout on {provider_name}: {exc}",
+            provider_name=provider_name,
+            reason=reason_from_http_error(exc),
         ) from exc
     except httpx.HTTPStatusError as exc:
         raise ProviderError(
             f"Stream HTTP {exc.response.status_code} from {provider_name}",
             provider_name=provider_name,
             status_code=exc.response.status_code,
+            reason=reason_from_status(exc.response.status_code, error_body),
         ) from exc
     except Exception as exc:
         raise ProviderError(
             f"Stream error on {provider_name}: {type(exc).__name__}",
             provider_name=provider_name,
+            reason=reason_from_http_error(exc),
         ) from exc

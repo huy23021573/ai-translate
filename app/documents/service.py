@@ -27,6 +27,7 @@ from app.models.schemas import (
     TranslationMode,
 )
 from app.pipeline.service import TranslationService
+from app.providers.base import AllProvidersFailedError
 
 SUPPORTED_DOC_EXTENSIONS = {".pdf", ".docx", ".doc"}
 JobStatus = Literal[
@@ -450,7 +451,10 @@ class DocumentTranslationService:
                     is_private=job.privacy_level == "private"
                 )
                 job.status = "failed"
-                job.error = f"Không thể dịch tài liệu: {exc}"
+                # The UI already puts "Không thể dịch tài liệu:" in front
+                job.error = (
+                    exc.user_message if isinstance(exc, AllProvidersFailedError) else str(exc)
+                ) or type(exc).__name__
             finally:
                 if job.status == "failed" and not job.pages_done:
                     job.original_bytes = None  # otherwise the finished pages stay viewable

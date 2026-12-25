@@ -57,6 +57,7 @@ from app.providers.base import (
     ProviderResult,
     TranslationProvider,
 )
+from app.providers.failure_message import describe_failure
 from app.routing.router import RoutingDecision, TranslationRouter
 
 
@@ -308,9 +309,11 @@ class TranslationService:
                 f"No {scope} translation providers available for request.",
                 is_private=decision.is_private,
                 errors=["no_healthy_candidates"],
+                pii_types=decision.pii_scan.pii_types,
             )
 
         errors: list[str] = []
+        causes: list[tuple[str, str]] = []
         primary_name = candidates[0].name
         for idx, provider in enumerate(candidates):
             # Defense-in-depth check before every single outbound call.
@@ -331,14 +334,18 @@ class TranslationService:
             except ProviderError as exc:
                 breaker.record_failure()
                 errors.append(f"{provider.name}:{exc}")
+                causes.append((provider.name, exc.reason))
             except Exception as exc:
                 breaker.record_failure()
                 errors.append(f"{provider.name}:{type(exc).__name__}")
+                causes.append((provider.name, "unknown"))
 
         raise AllProvidersFailedError(
             "All permitted translation providers failed.",
             is_private=decision.is_private,
             errors=errors,
+            causes=causes,
+            pii_types=decision.pii_scan.pii_types,
         )
 
     async def _maybe_repair_cjk_leakage(
@@ -885,10 +892,10 @@ class TranslationService:
                 {
                     "request_id": request_id,
                     "code": "no_providers_available",
-                    "message": (
-                        "No internal providers available for confidential request."
-                        if decision.is_private
-                        else "No translation providers available."
+                    "message": describe_failure(
+                        is_private=decision.is_private,
+                        causes=[],
+                        pii_types=decision.pii_scan.pii_types,
                     ),
                 },
             )
@@ -976,6 +983,7 @@ class TranslationService:
             )
 
             chunk_succeeded = False
+            causes: list[tuple[str, str]] = []
             for idx, provider in enumerate(candidates):
                 if decision.is_private and not provider.is_internal:
                     continue
@@ -1041,8 +1049,9 @@ class TranslationService:
                     )
                     chunk_succeeded = True
                     break
-                except (ProviderError, Exception):
+                except Exception as exc:
                     breaker.record_failure()
+                    causes.append((provider.name, getattr(exc, "reason", "unknown")))
                     if buffer:
                         break
                     continue
@@ -1054,7 +1063,11 @@ class TranslationService:
                     {
                         "request_id": request_id,
                         "code": "translation_failed",
-                        "message": "Failed to stream translation from allowed providers.",
+                        "message": describe_failure(
+                            is_private=decision.is_private,
+                            causes=causes,
+                            pii_types=decision.pii_scan.pii_types,
+                        ),
                     },
                 )
                 return

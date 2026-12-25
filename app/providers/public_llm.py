@@ -52,6 +52,7 @@ class PublicLLMProvider(TranslationProvider):
                 f"PUBLIC_LLM_API_KEY is missing for backend '{self.backend}'",
                 provider_name=self.name,
                 retryable=False,
+                reason="auth",
             )
 
     async def translate(self, request: ProviderRequest) -> ProviderResult:

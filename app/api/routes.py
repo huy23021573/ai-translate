@@ -174,7 +174,7 @@ async def translate_text(
             detail={
                 "error": "all_providers_failed",
                 "privacy_enforced": exc.is_private,
-                "message": str(exc),
+                "message": exc.user_message,
             },
         ) from exc
 
@@ -463,7 +463,7 @@ async def translate_document_direct(
             detail={
                 "error": "all_providers_failed",
                 "privacy_enforced": exc.is_private,
-                "message": str(exc),
+                "message": exc.user_message,
             },
         ) from exc
 
