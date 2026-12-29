@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import re
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
@@ -24,6 +25,7 @@ from app.models.schemas import (
     PrivacyLevel,
     TargetLang,
     TranslateRequest,
+    TranslateResponse,
     TranslationMode,
 )
 from app.pipeline.academic import (
@@ -33,6 +35,7 @@ from app.pipeline.academic import (
     is_english_label,
     missing_numbers,
     reference_flags,
+    restore_citations,
     vietnamese_number_style,
     with_academic_terms,
 )
@@ -65,10 +68,13 @@ from app.routing.router import RoutingDecision
 _SEG_TAG_RE = re.compile(r'<seg\s+id=["\']?(\d+)["\']?\s*>([\s\S]*?)</seg>', re.IGNORECASE)
 # Thẻ `<r0>...</r0>` đánh dấu kiểu chữ trong câu
 _INLINE_TAG_STRIP_RE = re.compile(r"</?r\d+>")
+_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 # Chuỗi không có chữ cái nào (số, ngày, ký hiệu, tiền tệ) hoặc chỉ là URL
 _PURE_URL_OR_EMAIL_RE = re.compile(
     r"^(?:https?://\S+|[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})$"
 )
+# Số liệu viết gọn trong bảng (`100K`, `1.5M`), giữ nguyên để không bị viết dài ra
+_SHORT_NUMBER_RE = re.compile(r"^[+\-~≈<>]?\d+(?:[.,]\d+)*\s?[KMBG]$")
 
 ProgressCallback = Callable[[int, int, str], Awaitable[None] | None]
 # Nhận vị trí của đoạn và bản dịch khi cả nhóm đã xong. Danh sách trả về mới là bản cuối:
@@ -76,6 +82,13 @@ ProgressCallback = Callable[[int, int, str], Awaitable[None] | None]
 SegmentCallback = Callable[[int, str], None]
 # Khi có người đang xem, dịch và hiện mỗi lần chừng này đoạn, từ trên xuống dưới
 LIVE_GROUP_SIZE = 5
+_CJK_CHAR_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
+# Hết câu rồi đến chữ hoa hoặc chữ Á Đông, nên "et al. (2019)" không bị cắt
+_SENTENCE_GAP_RE = re.compile(
+    r"(?<=[。！？．])|(?:(?<=[^\W\d_]{2}[.!?])|(?<=[)\]\d][.!?]))\s+(?=[^\W\d_])(?![a-z])"
+)
+# Số đoạn đã dịch đưa kèm mỗi lô, và độ dài tối đa của từng đoạn
+_MAX_EXAMPLES, _MAX_EXAMPLE_CHARS = 3, 400
 
 
 def is_translatable_segment(text: str) -> bool:
@@ -83,7 +96,7 @@ def is_translatable_segment(text: str) -> bool:
     stripped = MATH_TOKEN_RE.sub("", _INLINE_TAG_STRIP_RE.sub("", text)).strip()
     if not stripped:
         return False
-    if _PURE_URL_OR_EMAIL_RE.match(stripped):
+    if _PURE_URL_OR_EMAIL_RE.match(stripped) or _SHORT_NUMBER_RE.match(stripped):
         return False
     if len(stripped) == 1 and stripped.isascii():
         return False  # Nhãn như `A`, `B` trong bảng
@@ -119,6 +132,15 @@ class BatchTranslationStats:
         self.input_tokens += input_tokens
         self.output_tokens += output_tokens
 
+    def add_response(self, reply: TranslateResponse) -> None:
+        self.add_call(
+            reply.provider_used,
+            reply.model_used,
+            reply.fallback_triggered,
+            reply.input_tokens,
+            reply.output_tokens,
+        )
+
 
 def merge_stats(
     total: BatchTranslationStats | None, part: BatchTranslationStats
@@ -153,6 +175,52 @@ class DocumentContext:
     history: list[str] = field(default_factory=list)
     translations: dict[str, str] = field(default_factory=dict)
     grounding_glossed: bool = False
+
+
+def _term_pieces(text: str) -> set[str]:
+    """Các mẩu chữ dùng để so hai đoạn: từ dài, từ katakana và cặp chữ Hán hoặc Hangul liền nhau."""
+    pieces = {w.lower() for w in re.findall(r"[^\W\d_]{5,}", text) if not _CJK_CHAR_RE.search(w)}
+    pieces.update(re.findall(r"[\u30a1-\u30ff]{3,}", text))
+    for run in re.findall(r"[\u3400-\u9fff]{2,}|[\uac00-\ud7af]{2,}", text):
+        pieces.update(run[i : i + 2] for i in range(len(run) - 1))
+    return pieces
+
+
+def _aligned_sentences(source: str, translated: str) -> list[tuple[str, str]]:
+    """Tách đoạn dài thành từng cặp câu, chỉ khi hai bên có cùng số câu."""
+    if len(source) <= _MAX_EXAMPLE_CHARS // 2:
+        return [(source, translated)]
+    sentences = [
+        [part.strip() for part in _SENTENCE_GAP_RE.split(text) if part.strip()]
+        for text in (source, translated)
+    ]
+    if len(sentences[0]) != len(sentences[1]):
+        return [(source, translated)]
+    return list(zip(*sentences))
+
+
+def similar_translations(text: str, earlier: list[tuple[str, str]]) -> str:
+    """Vài đoạn đã dịch có chung nhiều thuật ngữ nhất với `text`, để model dùng lại cách dịch cũ."""
+    wanted = _term_pieces(text)
+    pool = [
+        (src, out, _term_pieces(src))
+        for pair in earlier
+        for src, out in _aligned_sentences(*pair)
+        if 12 <= len(src) <= _MAX_EXAMPLE_CHARS
+    ]
+    seen_in = Counter(piece for *_, pieces in pool for piece in pieces)
+    chosen: list[str] = []
+    for _ in range(_MAX_EXAMPLES):
+        # Từ xuất hiện khắp tài liệu thì ít giá trị hơn từ hiếm
+        best = max(
+            pool, key=lambda item: sum(1 / seen_in[p] ** 0.5 for p in item[2] & wanted), default=None
+        )
+        if best is None or len(best[2] & wanted) < 2:
+            break
+        chosen.append(f"{best[0]}\n=> {best[1]}")
+        wanted -= best[2]
+        pool.remove(best)
+    return "\n".join(chosen)
 
 
 def _keep_outer_space(source: str, translated: str) -> str:
@@ -269,6 +337,10 @@ class BatchSegmentTranslator:
             "- KHÔNG gộp thẻ, KHÔNG bỏ sót thẻ nào, KHÔNG thêm bất kỳ lời dẫn hay giải thích nào ngoài các thẻ `<seg>`.\n"
             "- Nếu bên trong đoạn có thẻ định dạng inline như `<r0>...</r0>`, `<r1>...</r1>`, hãy giữ nguyên cặp thẻ đó bao quanh từ tương ứng sau khi dịch."
         )
+        if strict_terms:
+            # Bảng thuật ngữ nằm xa ở đầu prompt nên model hay bỏ qua, phải nhắc lại sát đoạn cần dịch
+            required = "; ".join(f'"{src}" là "{tgt}"' for src, tgt in strict_terms.items())
+            batch_instruction += f"\n- Thuật ngữ có trong các đoạn này PHẢI dịch đúng như sau: {required}."
         # Lời dặn chỉ nằm trong system prompt: `text` chỉ được chứa nội dung gốc.
         full_user = "\n".join(f'<seg id="{idx}">{txt}</seg>' for idx, txt in batch)
 
@@ -441,6 +513,11 @@ class BatchSegmentTranslator:
 
         # Phần đầu bài báo (tên bài, tác giả, tóm tắt) cho model biết các lô đang nói về gì
         paper_start = ""
+        # Email không nằm trong các đoạn cần dịch, nhưng tên chữ Hán phải đọc theo nó.
+        # Đây là thông tin cá nhân nên chỉ đưa cho model nội bộ
+        author_emails = ""
+        if academic and context is not None and decision.is_private:
+            author_emails = ", ".join(dict.fromkeys(_EMAIL_RE.findall(context.text[:4000])))[:400]
         reference_unique: set[int] = set()
         earlier = [h.strip() for h in history if is_translatable_segment(h)]
         running_text = earlier + [_INLINE_TAG_STRIP_RE.sub("", t) for t in unique_list]
@@ -478,8 +555,10 @@ class BatchSegmentTranslator:
             cleaned = clean_translation_output(candidate, source_text=src_seg) if candidate else ""
             if not cleaned:
                 return ""
-            plain_cleaned = _INLINE_TAG_STRIP_RE.sub("", cleaned)
             plain_src = _INLINE_TAG_STRIP_RE.sub("", src_seg)
+            if academic:
+                cleaned = restore_citations(plain_src, cleaned)
+            plain_cleaned = _INLINE_TAG_STRIP_RE.sub("", cleaned)
             leaks = find_leaked_source_segments(
                 plain_cleaned,
                 source_lang=lang,
@@ -494,11 +573,23 @@ class BatchSegmentTranslator:
             )
             return "" if leaks or unfaithful else cleaned
 
-        def _context_for(u_idx: int) -> str:
+        def _context_for(u_idx: int, texts: list[str]) -> str:
             position = len(earlier) + u_idx
             recent = "\n".join(running_text[max(0, position - 2) : position])[-600:]
+            if author_emails and position < 20:
+                recent = f"[Email tác giả, cho biết cách đọc tên người]\n{author_emails}\n{recent}"
             if paper_start and position > 2:
-                return f"[Phần đầu bài]\n{paper_start}\n[Đoạn ngay trước]\n{recent}"
+                recent = f"[Phần đầu bài]\n{paper_start}\n[Đoạn ngay trước]\n{recent}"
+            if target_lang != "vi":
+                return recent
+            done = dict(context.translations) if context else {}
+            done.update((unique_list[u], t) for u, t in translated_unique.items() if u not in reference_unique)
+            examples = similar_translations(
+                "\n".join(texts),
+                [tuple(_INLINE_TAG_STRIP_RE.sub("", t) for t in pair) for pair in done.items() if pair[0] != pair[1]],
+            )
+            if examples:
+                recent += f"\n[Đã dịch trong tài liệu này, thuật ngữ trùng thì dịch y như vậy]\n{examples}"
             return recent
 
         if context:
@@ -583,13 +674,7 @@ class BatchSegmentTranslator:
                 translated_unique[u_idx] = from_markdown(
                     single_resp.translated_text, tag_numbers, clean_src
                 )
-                stats.add_call(
-                    single_resp.provider_used,
-                    single_resp.model_used,
-                    single_resp.fallback_triggered,
-                    single_resp.input_tokens,
-                    single_resp.output_tokens,
-                )
+                stats.add_response(single_resp)
                 done_count += 1
                 await self._notify(progress_cb, done_count, total_unique, "translating")
 
@@ -621,7 +706,7 @@ class BatchSegmentTranslator:
                 batches.append((lang, batch, finished))
 
         for batch_lang, batch, finished in batches:
-            batch_context = _context_for(batch[0][0])
+            batch_context = _context_for(batch[0][0], [t for _, t in batch])
             batch_plain = "\n".join(_INLINE_TAG_STRIP_RE.sub("", t) for _, t in batch)
             glossary_match = merged_glossary.filter_for_text(batch_plain)
 
@@ -666,16 +751,10 @@ class BatchSegmentTranslator:
                 else:
                     # Dịch lại riêng từng đoạn qua TranslationService (có sửa chữ sót 2 bước)
                     single_resp = await self.service.translate(
-                        _segment_request(src_seg, batch_lang, _context_for(u_idx))
+                        _segment_request(src_seg, batch_lang, _context_for(u_idx, [src_seg]))
                     )
                     translated_unique[u_idx] = single_resp.translated_text
-                    stats.add_call(
-                        single_resp.provider_used,
-                        single_resp.model_used,
-                        single_resp.fallback_triggered,
-                        single_resp.input_tokens,
-                        single_resp.output_tokens,
-                    )
+                    stats.add_response(single_resp)
 
                 done_count += 1
                 await self._notify(progress_cb, done_count, total_unique, "translating")
@@ -698,6 +777,8 @@ class BatchSegmentTranslator:
                 final_segments.append(orig)
                 continue
             translated_core = translated_unique.get(u_idx, orig.strip())
+            if academic:
+                translated_core = restore_citations(orig, translated_core)
             final_segments.append(_keep_outer_space(orig, translated_core))
 
         if academic:

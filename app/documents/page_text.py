@@ -11,7 +11,11 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
+
+from app.documents.inline_math import is_math_span
+from app.documents.math_pictures import mark_unreadable_fonts, merge_stacked_math
 
 # `(hình đầu, hình cuối, ký tự đầu)` trong Cambria Math; các dòng cuối là bản vẽ nhỏ hơn
 # của cùng những chữ đó, dùng cho chỉ số trên và dưới
@@ -36,6 +40,14 @@ _CAMBRIA_MATH_SIGNS = {0x0744: "ℎ", 0x0DCD: "∑", 0x0DE9: "˜"}
 _BOLD_FLAG = 16
 _TALLEST_LINE = 2.2  # lần cỡ chữ
 _HEAVY_CJK_FONTS = ("simhei", "heiti")
+
+# Font `Adv...` của các nhà xuất bản (Elsevier, APS) ghi dấu toán bằng mã của chữ khác
+_PUBLISHER_SIGNS = str.maketrans({"þ": "+", "¼": "=", "ð": "(", "Þ": ")"})
+# Ký tự điều khiển (tab, ngắt dòng mềm) không có hình, vẽ ra sẽ thành ô lỗi
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+# Hàng chấm dẫn của mục lục: `Chương 1 ........ 5`
+LEADER_RE = re.compile(r"(?:[.·․‥…_]\s*){6,}|…{2,}")
 
 _Point = tuple[float, float]
 
@@ -81,11 +93,16 @@ def _rebuild_span(
 ) -> list[dict[str, Any]]:
     """Đổi một span đang chia theo từng chữ thành các span thường, mỗi độ đậm một span."""
     parts: list[dict[str, Any]] = []
-    for char in span["chars"]:
+    # Mục lục: tên mục, hàng chấm dẫn và số trang là ba phần riêng
+    cuts = {
+        edge for leader in LEADER_RE.finditer("".join(char["c"][:1] for char in span["chars"]))
+        for edge in leader.span()
+    }
+    for index, char in enumerate(span["chars"]):
         point = _point(char["origin"])
         text = repaired.get(point, char["c"])
         heavy = point in bold
-        if parts and (not text.strip() or parts[-1]["heavy"] == heavy):
+        if parts and index not in cuts and (not text.strip() or parts[-1]["heavy"] == heavy):
             part = parts[-1]
             part["text"] += text
             part["bbox"] = (*part["bbox"][:2], max(part["bbox"][2], char["bbox"][2]), part["bbox"][3])
@@ -104,6 +121,97 @@ def _rebuild_span(
     return parts
 
 
+def _letters_drawn_apart(content: dict[str, Any]) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """Các cặp `(dòng, mảnh chữ)` mà mảnh nằm lọt trong dòng nhưng được ghi thành dòng riêng.
+
+    Font thiếu chữ có dấu thì file mượn font khác cho riêng những chữ đó: `H th ng` và `ệ`, `ố`.
+    """
+    lines = []
+    for block in content.get("blocks") or []:
+        for line in block.get("lines") or []:
+            spans = [span for span in line["spans"] if _span_text(span).strip()]
+            if spans and abs(float((line.get("dir") or (1, 0))[0]) - 1.0) < 0.01:
+                lines.append((line, spans, "".join(_span_text(span) for span in spans)))
+    pairs = []
+    for piece, spans, text in lines:
+        word = text.strip()
+        if len(word) > 8 or not all(c.isalpha() or c.isspace() for c in word) or not _is_simple_script(word):
+            continue
+        size, baseline = float(spans[0]["size"]), float(spans[0]["origin"][1])
+        x0 = float(spans[0]["bbox"][0])
+        for line, others, longer in lines:
+            if (
+                line is not piece
+                and len(longer) > len(text)
+                and others[0]["bbox"][0] - size * 0.2 <= x0 <= others[-1]["bbox"][2] + size * 0.2
+                and abs(float(others[0]["origin"][1]) - baseline) <= size * 0.15
+                and abs(float(others[0]["size"]) - size) <= size * 0.3
+            ):
+                pairs.append((line, piece))
+                break
+    return pairs
+
+
+def _is_simple_script(word: str) -> bool:
+    """Chữ Latinh, Hy Lạp, Kirin có dấu; chữ viết từ phải sang trái hoặc CJK thì không ghép."""
+    return not word.isascii() and all(ord(c) < 0x590 or 0x1E00 <= ord(c) < 0x2000 for c in word)
+
+
+def _span_text(span: dict[str, Any]) -> str:
+    return span["text"] if "text" in span else "".join(char["c"] for char in span["chars"])
+
+
+def _put_letters_back(content: dict[str, Any]) -> None:
+    pairs = _letters_drawn_apart(content)
+    pieces_of: dict[int, list[dict[str, Any]]] = {}
+    host_of = {id(piece): line for line, piece in pairs}
+    for line, piece in pairs:
+        # Dòng chứa mảnh này có thể chính nó cũng là mảnh của một dòng dài hơn
+        seen = {id(line)}
+        while id(line) in host_of and id(host_of[id(line)]) not in seen:
+            line = host_of[id(line)]
+            seen.add(id(line))
+        pieces_of.setdefault(id(line), []).append(piece)
+    for block in content.get("blocks") or []:
+        for line in block.get("lines") or []:
+            if id(line) not in pieces_of or id(line) in host_of:
+                continue
+            own = [(char, span) for span in line["spans"] for char in span["chars"]]
+            added = [
+                (char, span) for piece in pieces_of[id(line)] for span in piece["spans"]
+                for char in span["chars"] if char["c"].strip()
+            ]
+            # Dấu cách của dòng chỉ là chỗ trống chờ chữ bị thiếu
+            own = [
+                (char, span) for char, span in own
+                if char["c"].strip()
+                or not any(
+                    a["bbox"][0] < char["bbox"][2] - 0.1 and a["bbox"][2] > char["bbox"][0] + 0.1
+                    for a, _ in added
+                )
+            ]
+            spans: list[dict[str, Any]] = []
+            last: Any = None
+            heavy = 0
+            for char, span in sorted([*own, *added], key=lambda item: item[0]["origin"][0]):
+                borrowed = any(span is s for piece in pieces_of[id(line)] for s in piece["spans"])
+                if not borrowed:
+                    heavy = int(span.get("flags") or 0) & _BOLD_FLAG
+                if span is not last:
+                    flags = int(span.get("flags") or 0) | (heavy if borrowed else 0)
+                    spans.append({**span, "chars": [], "flags": flags, "origin": char["origin"]})
+                    last = span
+                spans[-1]["chars"].append(char)
+            for span in spans:
+                boxes = [char["bbox"] for char in span["chars"]]
+                span["bbox"] = (
+                    min(b[0] for b in boxes), min(b[1] for b in boxes),
+                    max(b[2] for b in boxes), max(b[3] for b in boxes),
+                )
+            line["spans"] = spans
+        block["lines"] = [line for line in block.get("lines") or [] if id(line) not in host_of]
+
+
 def _trim_height(span: dict[str, Any]) -> None:
     x0, y0, x1, y1 = span["bbox"]
     size = float(span.get("size") or 0)
@@ -117,10 +225,58 @@ def _mark_heavy_fonts(spans: list[dict[str, Any]]) -> None:
     heavy = [
         span for span in spans
         if any(name in str(span.get("font") or "").lower() for name in _HEAVY_CJK_FONTS)
+        and not re.search(r"light|thin|regular", str(span.get("font") or ""), re.IGNORECASE)
     ]
     if sum(len(s["text"]) for s in heavy) < sum(len(s["text"]) for s in spans) * 0.3:
         for span in heavy:
             span["flags"] = int(span.get("flags") or 0) | _BOLD_FLAG
+
+
+def _mark_darker_cjk_fonts(page: Any, spans: list[dict[str, Any]]) -> None:
+    """Font CJK của các xưởng chữ (`FZDHTJW`) không ghi độ đậm: đo lượng mực so với chữ thân bài."""
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for span in spans:
+        text = span["text"].strip()
+        cjk = sum("\u3400" <= ch <= "\u9fff" or "\uac00" <= ch <= "\ud7a3" for ch in text)
+        if cjk >= 2 and cjk * 2 >= len(text):
+            groups.setdefault(str(span.get("font") or ""), []).append(span)
+    if len(groups) < 2 or page.rotation:
+        return
+    import numpy as np
+    import pymupdf
+
+    pixmap = page.get_pixmap(dpi=144, colorspace=pymupdf.csGRAY, annots=False)
+    image = np.frombuffer(pixmap.samples, np.uint8).reshape(pixmap.height, pixmap.stride)
+    scale = 144 / 72
+
+    def _ink(span: dict[str, Any]) -> float | None:
+        x0, y0, x1, y1 = (int(v * scale) for v in span["bbox"])
+        area = image[max(0, y0) : y1, max(0, x0) : min(x1, pixmap.width)].astype(float)
+        if area.size < 200:
+            return None
+        # Chữ đậm có thể phủ hơn nửa khung, nên màu giấy lấy ở viền khung
+        border = np.concatenate([area[0], area[-1], area[:, 0], area[:, -1]]).astype(int)
+        paper = float(np.bincount(border).argmax())
+        contrast = float(np.abs(area - paper).max())
+        if contrast < 60:
+            return None
+        size = float(span["size"]) * scale
+        return float(np.abs(area - paper).sum() / contrast / (size * (x1 - x0)))
+
+    ink: dict[str, float] = {}
+    for font, items in groups.items():
+        values = sorted(v for v in map(_ink, items[:12]) if v is not None)
+        if values:
+            ink[font] = values[len(values) // 2]
+    letters = {font: sum(len(span["text"]) for span in groups[font]) for font in ink}
+    if len(ink) < 2:
+        return
+    body = max(letters, key=lambda font: letters[font])
+    for font, value in ink.items():
+        if letters[font] < letters[body] * 0.6 and value >= ink[body] * 1.35:
+            for span in spans:
+                if span.get("font") == font:
+                    span["flags"] = int(span.get("flags") or 0) | _BOLD_FLAG
 
 
 def _content_only(page: Any) -> Any | None:
@@ -152,17 +308,37 @@ def find_erased_letters(
     boxes: list[Any] = []
     for span in before.get_texttrace():
         size = float(span["size"])
+        if _is_watermark(span):
+            continue
+        upright = abs(float(span["dir"][0]) - 1.0) < 0.05
         for _code, _glyph, origin, bbox in span["chars"]:
             if _point(origin) in left or bbox[2] <= bbox[0]:
                 continue
             middle = pymupdf.Point((bbox[0] + bbox[2]) / 2, origin[1] - size * 0.3)
             if any(
-                area.x0 - 1.0 <= middle.x <= area.x1 + 1.0
-                and area.y0 - margin * 0.3 <= middle.y <= area.y1 + margin * 0.3
+                area.x0 - 0.3 <= middle.x <= area.x1 + 0.3
+                # Chỉ số trên và dưới nhô ra ngoài khung, còn chữ cỡ thường là của dòng khác
+                and area.y0 - margin * spill <= middle.y <= area.y1 + margin * spill
                 for area, margin in replaced
+                for spill in [0.3 if size < margin * 0.85 else 0.0]
             ):
                 continue
             box = pymupdf.Rect(bbox[0] - 0.5, origin[1] - size * 0.95, bbox[2] + 0.5, origin[1] + size * 0.3)
+            # Không chép kèm phần của chữ gốc nằm sát bên, phần đó đã có bản dịch
+            for area, _ in replaced:
+                if not area.intersects(box):
+                    continue
+                if not upright:
+                    if area.x0 > box.x0:
+                        box.x1 = min(box.x1, area.x0)
+                    else:
+                        box.x0 = max(box.x0, area.x1)
+                elif area.y0 >= origin[1] - size * 0.2:
+                    box.y1 = min(box.y1, area.y0)
+                elif area.y1 <= origin[1] - size * 0.5:
+                    box.y0 = max(box.y0, area.y1)
+            if box.x1 - box.x0 < 0.5 or box.y1 - box.y0 < 0.5:
+                continue
             near = next(
                 (b for b in reversed(boxes)
                  if abs(b.y1 - box.y1) <= size * 0.5 and b.x0 - size <= box.x1 and box.x0 <= b.x1 + size),
@@ -175,13 +351,55 @@ def find_erased_letters(
     return boxes
 
 
+def _is_watermark(span: dict[str, Any]) -> bool:
+    """Chữ viết chéo trang. Khung của nó phủ lên cả bảng và đoạn văn nên không chép theo khung được."""
+    return min(abs(float(value)) for value in span["dir"]) > 0.08
+
+
+def restore_watermark(before: Any, after: Any) -> None:
+    """Vẽ lại, nằm dưới nội dung, các chữ của dấu chìm đã bị xóa lây khi thay chữ nằm trên nó."""
+    import pymupdf
+
+    marks = [span for span in before.get_texttrace() if _is_watermark(span)]
+    if not marks:
+        return
+    left = {_point(char[2]) for span in after.get_texttrace() for char in span["chars"]}
+    for span in marks:
+        lost = [c for c in span["chars"] if _point(c[2]) not in left and c[0] > 32]
+        if not lost or span.get("type") == 3:
+            continue
+        cos, sin = (float(value) for value in span["dir"])
+        # Tọa độ trang hướng xuống dưới, nên góc quay đổi dấu
+        turn = pymupdf.Matrix(cos, -sin, sin, cos, 0, 0)
+        for code, _glyph, origin, _bbox in lost:
+            name = "helv" if code < 256 else "china-s"
+            font = pymupdf.Font(name)
+            if not font.has_glyph(code):
+                continue
+            writer = pymupdf.TextWriter(after.rect)
+            writer.append(origin, chr(code), font=font, fontsize=float(span["size"]))
+            writer.write_text(
+                after, color=span["color"], opacity=float(span.get("opacity") or 1.0),
+                overlay=False, morph=(pymupdf.Point(origin), turn),
+            )
+
+
 def read_page_text(page: Any) -> dict[str, Any]:
     """Như `page.get_text("dict")`, nhưng đã sửa chữ lỗi, chữ đậm giả và chiều cao dòng."""
     repaired, bold = _drawn_letters(page)
-    letter_by_letter = bool(repaired or bold)
-    content = page.get_text(
-        "rawdict" if letter_by_letter else "dict", textpage=_content_only(page)
+    textpage = _content_only(page)
+    content = page.get_text("dict", textpage=textpage)
+    scattered = bool(_letters_drawn_apart(content))
+    has_leaders = any(
+        LEADER_RE.search(span["text"]) and re.search(r"\w", span["text"])
+        for block in content.get("blocks") or [] for line in block.get("lines") or []
+        for span in line["spans"]
     )
+    letter_by_letter = bool(repaired or bold or scattered or has_leaders)
+    if letter_by_letter:
+        content = page.get_text("rawdict", textpage=textpage)
+    if scattered:
+        _put_letters_back(content)
     spans: list[dict[str, Any]] = []
     for block in content.get("blocks") or []:
         for line in block.get("lines") or []:
@@ -189,8 +407,14 @@ def read_page_text(page: Any) -> dict[str, Any]:
                 line["spans"] = [
                     part for span in line["spans"] for part in _rebuild_span(span, repaired, bold)
                 ]
-            for span in line["spans"]:
-                _trim_height(span)
             spans.extend(line["spans"])
+    mark_unreadable_fonts(page, spans, is_math_span)
+    for span in spans:
+        span["text"] = _CONTROL_CHARS_RE.sub(" ", span["text"])
+        if re.match(r"(?:\w{6}\+)?Adv(?:P|TT|OT|PS|Math)", str(span.get("font") or "")):
+            span["text"] = span["text"].translate(_PUBLISHER_SIGNS)
+        _trim_height(span)
     _mark_heavy_fonts(spans)
+    _mark_darker_cjk_fonts(page, spans)
+    merge_stacked_math(page, content, is_math_span)
     return content

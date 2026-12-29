@@ -23,7 +23,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -32,16 +32,20 @@ from app.documents.batch_translator import (
     BatchTranslationStats,
     DocumentContext,
     ProgressCallback,
-    is_translatable_segment,
     merge_stats,
 )
-from app.documents.inline_tags import BOLD_TAG_BASE
+from app.documents.docx_paragraph import (
+    ParagraphSlot,
+    is_bold,
+    read_paragraph,
+    visible_runs,
+    write_paragraph,
+)
 from app.documents.options import TranslationOptions
 from app.pipeline.academic import resolve_document_tone
 
 _OLE_DOC_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 _ZIP_MAGIC = b"PK\x03\x04"
-_RUN_TAG_TOKEN_RE = re.compile(r"<r(\d+)>([\s\S]*?)</r\1>")
 _ANY_RUN_TAG_RE = re.compile(r"</?r\d+>")
 _CJK_RE = re.compile(r"[\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]")
 
@@ -119,288 +123,14 @@ def convert_legacy_doc_to_docx(doc_bytes: bytes) -> bytes:
     )
 
 
-def _run_has_non_text_payload(run_el: Any) -> bool:
-    """True nếu `<w:r>` chứa hình vẽ, ảnh, trường tự động hoặc ngắt trang."""
-    for child in run_el:
-        local = child.tag.rsplit("}", 1)[-1]
-        if local in {"drawing", "pict", "object", "fldChar", "instrText", "ruby"}:
-            return True
-        if local == "br" and child.attrib:
-            return True
-    return False
-
-
-def _paragraph_has_complex_fields(p_el: Any) -> bool:
-    """Bỏ qua đoạn mục lục / số trang tự động, vì ghi đè sẽ làm hỏng trường của Word."""
-    for el in p_el.iter():
-        local = el.tag.rsplit("}", 1)[-1]
-        if local in {"fldSimple", "instrText"}:
-            return True
-    return False
-
-
-def _is_bold(run: Any) -> bool:
-    """Chữ đậm đặt trên chính run, hoặc do kiểu ký tự như `Strong` của Word."""
-    if run.bold is not None:
-        return bool(run.bold)
-    if run._r.style is None:
-        return False
-    return bool(run.style.font.bold)
-
-
-def _run_style_signature(run: Any) -> tuple[Any, ...]:
-    font = run.font
-    color_rgb = str(font.color.rgb) if (font.color and font.color.rgb) else None
-    size_pt = int(font.size) if font.size else None
-    return (
-        _is_bold(run),
-        bool(run.italic),
-        bool(run.underline),
-        font.name or "",
-        size_pt,
-        color_rgb,
-        str(font.highlight_color) if font.highlight_color else None,
-        bool(font.strike),
-        bool(font.subscript),
-        bool(font.superscript),
-    )
-
-
-@dataclass(slots=True)
-class _RunSpanGroup:
-    runs: list[Any]
-    rpr_xml: Any | None
-    text: str
-
-    @property
-    def is_bold(self) -> bool:
-        return _is_bold(self.runs[0])
-
-
-def _style_of(run: Any) -> Any | None:
-    return copy.deepcopy(run._r.rPr) if run._r.rPr is not None else None
-
-
-def _merge_by_weight(groups: list[_RunSpanGroup]) -> list[_RunSpanGroup]:
-    """Gộp các nhóm kề nhau cùng đậm hoặc cùng thường, theo kiểu của nhóm dài nhất."""
-    merged: list[_RunSpanGroup] = []
-    bold: list[bool] = []
-    longest = 0
-    for group in groups:
-        if merged and bold[-1] == group.is_bold:
-            last = merged[-1]
-            if len(group.text) > longest:
-                last.rpr_xml, longest = group.rpr_xml, len(group.text)
-            last.runs.extend(group.runs)
-            last.text += group.text
-        else:
-            merged.append(_RunSpanGroup(list(group.runs), group.rpr_xml, group.text))
-            bold.append(group.is_bold)
-            longest = len(group.text)
-    return merged
-
-
-def _tab_part_groups(text_runs: list[Any]) -> list[_RunSpanGroup]:
-    """Mỗi phần chữ giữa các tab là một nhóm, theo kiểu của run dài nhất."""
-    parts: list[dict[int, int]] = [{}]
-    for number, run in enumerate(text_runs):
-        for k, piece in enumerate(run.text.split("\t")):
-            if k:
-                parts.append({})
-            parts[-1][number] = len(piece.strip())
-    groups: list[_RunSpanGroup] = []
-    for lengths in parts:
-        run = text_runs[max(lengths, key=lambda n: lengths[n])]
-        groups.append(_RunSpanGroup([run], _style_of(run), run.text))
-    return groups
-
-
-@dataclass(slots=True)
-class _ParagraphSlot:
-    paragraph: Any
-    groups: list[_RunSpanGroup]
-    serialized_text: str
-    uses_inline_tags: bool
-    tab_parts: list[str] | None = None
-    tab_groups: list[_RunSpanGroup] | None = None
-
-
-def _extract_paragraph_slot(paragraph: Any) -> _ParagraphSlot | None:
-    """Chia một `docx.text.paragraph.Paragraph` thành các nhóm run cần dịch.
-
-    Chỉ đụng đến run toàn chữ; run có hình trong dòng được để nguyên!
-    Các cột cách nhau bằng tab (`\\t`) được giữ bằng cách tách theo `\\t`,
-    nên "bảng" căn bằng tab trong Word không bao giờ mất điểm dừng tab!
-    """
-    p_el = paragraph._p
-    if _paragraph_has_complex_fields(p_el):
-        return None
-
-    runs = list(paragraph.runs)
-    if not runs:
-        return None
-
-    has_special_runs = any(_run_has_non_text_payload(r._r) for r in runs)
-    text_runs = [r for r in runs if not _run_has_non_text_payload(r._r)]
-    if not text_runs:
-        return None
-
-    combined_plain = "".join(r.text for r in text_runs)
-    if not is_translatable_segment(combined_plain):
-        return None
-
-    # Đoạn dùng `\t` để căn cột thì giữ đúng cấu trúc `\t`!
-    if "\t" in combined_plain:
-        groups = [
-            _RunSpanGroup(
-                runs=text_runs,
-                rpr_xml=_style_of(text_runs[0]),
-                text=combined_plain,
-            )
-        ]
-        return _ParagraphSlot(
-            paragraph=paragraph,
-            groups=groups,
-            serialized_text=combined_plain,
-            uses_inline_tags=False,
-            tab_parts=combined_plain.split("\t"),
-            tab_groups=None if has_special_runs else _tab_part_groups(text_runs),
-        )
-
-    # Gộp các run kề nhau có định dạng giống hệt nhau
-    groups = []
-    if not has_special_runs:
-        for r in text_runs:
-            if not r.text:
-                continue
-            sig = _run_style_signature(r)
-            if groups and _run_style_signature(groups[-1].runs[0]) == sig:
-                groups[-1].runs.append(r)
-                groups[-1].text += r.text
-            else:
-                groups.append(_RunSpanGroup(runs=[r], rpr_xml=_style_of(r), text=r.text))
-    else:
-        groups.append(
-            _RunSpanGroup(
-                runs=text_runs,
-                rpr_xml=_style_of(text_runs[0]),
-                text=combined_plain,
-            )
-        )
-
-    if not groups:
-        return None
-
-    if len(groups) > 8:
-        # Quá nhiều thẻ làm model rối: chữ đậm quan trọng hơn font và màu
-        groups = _merge_by_weight(groups)
-    uses_inline_tags = 1 < len(groups) <= 16 and not has_special_runs
-    if uses_inline_tags:
-        serialized = "".join(
-            f"<r{tag}>{grp.text}</r{tag}>"
-            for idx, grp in enumerate(groups)
-            for tag in [idx + BOLD_TAG_BASE if grp.is_bold else idx]
-        )
-    else:
-        serialized = "".join(grp.text for grp in groups)
-
-    return _ParagraphSlot(
-        paragraph=paragraph,
-        groups=groups,
-        serialized_text=serialized,
-        uses_inline_tags=uses_inline_tags,
-    )
-
-
-def _write_plain(runs: list[Any], text: str) -> None:
-    runs[0].text = text
-    for extra_run in runs[1:]:
-        extra_run.text = ""
-
-
-def _write_tab_parts(slot: _ParagraphSlot, runs: list[Any], parts: list[str]) -> None:
-    """Ghi từng phần chữ giữa các tab theo kiểu riêng, giữ tab đúng chỗ cũ."""
-    p_el = slot.paragraph._p
-    for run in runs:
-        if run._r.getparent() is p_el:
-            p_el.remove(run._r)
-    for k, (part, group) in enumerate(zip(parts, slot.tab_groups or [])):
-        new_run = slot.paragraph.add_run(("\t" if k else "") + part)
-        if group.rpr_xml is not None:
-            new_run._r.insert(0, copy.deepcopy(group.rpr_xml))
-
-
-def _apply_translated_slot(slot: _ParagraphSlot, translated: str) -> None:
-    """Ghi bản dịch vào `slot.paragraph`, giữ định dạng của từng run."""
-    if not slot.uses_inline_tags:
-        clean_text = _ANY_RUN_TAG_RE.sub("", translated)
-        all_runs = [r for grp in slot.groups for r in grp.runs]
-        if not all_runs:
-            return
-        parts = clean_text.split("\t")
-        if slot.tab_groups is not None and len(parts) == len(slot.tab_groups):
-            _write_tab_parts(slot, all_runs, parts)
-            return
-        _write_plain(all_runs, clean_text)
-        return
-
-    # Đọc các phần `<rN>...</rN>` (và cả chữ nằm ngoài thẻ)
-    pieces: list[tuple[int, str]] = []
-    pos = 0
-    # Chữ nằm ngoài thẻ là chữ thường, trừ khi model làm mất hết thẻ
-    regular = [i for i, grp in enumerate(slot.groups) if not grp.is_bold]
-    candidates = regular if regular and _RUN_TAG_TOKEN_RE.search(translated) else range(len(slot.groups))
-    default_group_idx = max(candidates, key=lambda i: len(slot.groups[i].text))
-
-    for match in _RUN_TAG_TOKEN_RE.finditer(translated):
-        if match.start() > pos:
-            outside = _ANY_RUN_TAG_RE.sub("", translated[pos : match.start()])
-            if outside:
-                pieces.append((default_group_idx, outside))
-        grp_idx = int(match.group(1)) % BOLD_TAG_BASE
-        if grp_idx >= len(slot.groups):
-            grp_idx = default_group_idx
-        inner = _ANY_RUN_TAG_RE.sub("", match.group(2))
-        if inner:
-            pieces.append((grp_idx, inner))
-        pos = match.end()
-
-    if pos < len(translated):
-        tail = _ANY_RUN_TAG_RE.sub("", translated[pos:])
-        if tail:
-            pieces.append((default_group_idx, tail))
-
-    if not pieces:
-        # Dự phòng khi model bỏ hết thẻ
-        clean_text = _ANY_RUN_TAG_RE.sub("", translated)
-        all_runs = [r for grp in slot.groups for r in grp.runs]
-        _write_plain(all_runs, clean_text)
-        return
-
-    # Tạo lại các run chữ theo thứ tự, chép lại kiểu `<w:rPr>`
-    p_el = slot.paragraph._p
-    for grp in slot.groups:
-        for r in grp.runs:
-            if r._r.getparent() is p_el:
-                p_el.remove(r._r)
-
-    for grp_idx, piece_text in pieces:
-        new_run = slot.paragraph.add_run(piece_text)
-        template_rpr = slot.groups[grp_idx].rpr_xml
-        if template_rpr is not None:
-            if new_run._r.rPr is not None:
-                new_run._r.remove(new_run._r.rPr)
-            new_run._r.insert(0, copy.deepcopy(template_rpr))
-
-
-def _preview_html(slot: _ParagraphSlot, segments: list[str]) -> str:
+def _preview_html(slot: ParagraphSlot, segments: list[str]) -> str:
     """Vẽ đoạn đã dịch từ một bản sao, để đoạn thật chỉ bị ghi một lần."""
     from docx.text.paragraph import Paragraph
 
     draft = Paragraph(copy.deepcopy(slot.paragraph._p), slot.paragraph._parent)
-    draft_slot = _extract_paragraph_slot(draft)
+    draft_slot = read_paragraph(draft)
     if draft_slot is not None:
-        _apply_translated_slot(draft_slot, "\t".join(segments))
+        write_paragraph(draft_slot, segments)
     return _paragraph_to_safe_html(draft)
 
 
@@ -464,10 +194,29 @@ def _collect_all_paragraphs(doc: Any) -> list[Any]:
     return collected
 
 
+def _read_notes(doc: Any) -> list[tuple[Any, Any, list[Any]]]:
+    """Chú thích cuối trang và cuối tài liệu: `(phần của file, cây XML, các đoạn văn)`."""
+    from docx.oxml import parse_xml
+    from docx.text.paragraph import Paragraph
+
+    notes = []
+    for relation in doc.part.rels.values():
+        if relation.is_external or relation.reltype.rsplit("/", 1)[-1] not in {"footnotes", "endnotes"}:
+            continue
+        root = parse_xml(relation.target_part.blob)
+        paragraphs = [
+            Paragraph(element, doc)
+            for element in root.iter()
+            if isinstance(element.tag, str) and element.tag.endswith("}p") and "wordprocessingml" in element.tag
+        ]
+        notes.append((relation.target_part, root, paragraphs))
+    return notes
+
+
 def _paragraph_to_safe_html(paragraph: Any) -> str:
     """Đổi một đoạn `docx` thành HTML an toàn (đậm, nghiêng, gạch chân, màu RGB, tab)."""
     parts: list[str] = []
-    for run in paragraph.runs:
+    for run in visible_runs(paragraph):
         txt = run.text or ""
         if not txt:
             continue
@@ -482,7 +231,7 @@ def _paragraph_to_safe_html(paragraph: Any) -> str:
             piece = f"<u>{piece}</u>"
         if run.italic:
             piece = f"<em>{piece}</em>"
-        if _is_bold(run):
+        if is_bold(run):
             piece = f"<strong>{piece}</strong>"
         parts.append(piece)
     return "".join(parts) or html.escape(paragraph.text or "").replace(
@@ -784,6 +533,7 @@ async def translate_docx_bytes(
     và nhận lại lần nữa nếu bản cuối có thay đổi.
     """
     from docx import Document
+    from lxml import etree
 
     options = options or TranslationOptions()
     lower_name = filename.lower()
@@ -800,12 +550,13 @@ async def translate_docx_bytes(
             "Không đọc được cấu trúc file Word. Vui lòng kiểm tra file .docx không bị hỏng hoặc đặt mật khẩu."
         ) from exc
 
-    paragraphs = _collect_all_paragraphs(doc)
-    slots: list[_ParagraphSlot] = []
+    notes = _read_notes(doc)
+    paragraphs = _collect_all_paragraphs(doc) + [p for _, _, items in notes for p in items]
+    slots: list[ParagraphSlot] = []
     slot_paragraphs: list[Any] = []
     slot_id_by_p_el: dict[Any, int] = {}
     for p in paragraphs:
-        slot = _extract_paragraph_slot(p)
+        slot = read_paragraph(p)
         if slot is not None:
             slots.append(slot)
             slot_paragraphs.append(p)
@@ -822,10 +573,7 @@ async def translate_docx_bytes(
     slot_segment_slices: list[tuple[int, int]] = []
     for s in slots:
         start_i = len(source_segments)
-        if s.tab_parts is not None:
-            source_segments.extend(s.tab_parts)
-        else:
-            source_segments.append(s.serialized_text)
+        source_segments.extend(s.segments)
         slot_segment_slices.append((start_i, len(source_segments)))
 
     tone = resolve_document_tone(
@@ -916,11 +664,7 @@ async def translate_docx_bytes(
 
         for index in range(first, last + 1):
             s_start, s_end = (edge - part_start for edge in slot_segment_slices[index])
-            if slots[index].tab_parts is not None:
-                rejoined = "\t".join(translated_segments[s_start:s_end])
-                _apply_translated_slot(slots[index], rejoined)
-            else:
-                _apply_translated_slot(slots[index], translated_segments[s_start])
+            write_paragraph(slots[index], translated_segments[s_start:s_end])
         if on_segments is not None:
             final = {n: _paragraph_to_safe_html(slot_paragraphs[n]) for n in range(first, last + 1)}
             changed = [
@@ -934,6 +678,8 @@ async def translate_docx_bytes(
         orig_doc, doc, slot_index_by_p_order
     )
 
+    for part, root, _ in notes:
+        part._blob = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
     out_buf = io.BytesIO()
     doc.save(out_buf)
     return out_buf.getvalue(), ".docx", stats, docx_layout, comparison_items

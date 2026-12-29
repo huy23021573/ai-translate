@@ -789,13 +789,13 @@
 
     pdfPages.forEach((pg) => {
       const pNum = pg.page_number;
-      const ratio = `${pg.width} / ${pg.height}`;
-
       ["original", "translated"].forEach((side) => {
         const sheet = document.createElement("div");
         sheet.className = "pdf-page-sheet";
         sheet.dataset.page = String(pNum);
-        sheet.style.aspectRatio = ratio;
+        // Trang dịch có thể dài hơn trang gốc
+        const height = side === "original" ? pg.original_height || pg.height : pg.height;
+        sheet.style.aspectRatio = `${pg.width} / ${height}`;
         sheet.style.width = `${state.pdfZoom}%`;
 
         const badge = document.createElement("span");
@@ -829,6 +829,7 @@
     const draft = right && right.querySelector(".pdf-page-wait, .pdf-page-draft");
     if (!draft || right.dataset.done) return; // Đã hiện rồi
     right.dataset.done = "1";
+    right.style.aspectRatio = `${page.width} / ${page.height}`;
     const img = addPdfPageImage(right, jobId, "translated", page.page_number);
     if (draft.classList.contains("pdf-page-draft")) {
       // Giữ các khối đã dịch trên màn hình cho đến khi trang hoàn chỉnh tải xong
@@ -844,6 +845,35 @@
     ["left", "top", "width", "height"].forEach((side, i) => {
       node.style[side] = `${(rect[i] * 100).toFixed(2)}%`;
     });
+  }
+
+  // Chữ giữ nguyên cỡ: khối nào dài thêm thì các khối bên dưới nó dời xuống.
+  function pushDraftBlocksDown(draft) {
+    const pageHeight = draft.clientHeight;
+    if (!pageHeight) return;
+    const placed = [];
+    Array.from(draft.children)
+      .map((node) => ({
+        node,
+        rect: JSON.parse(node.dataset.rect),
+        cover: JSON.parse(node.dataset.cover),
+      }))
+      .sort((a, b) => a.rect[1] - b.rect[1])
+      .forEach(({ node, rect, cover }) => {
+        const [left, top, width] = rect;
+        let y = top * pageHeight;
+        placed.forEach((above) => {
+          const sameColumn = above.left < left + width && left < above.left + above.width;
+          // Giữ khoảng cách đoạn như bản gốc
+          const gap = Math.max(0, cover[1] - above.end) * pageHeight;
+          if (sameColumn && above.top < top) y = Math.max(y, above.bottom + gap);
+        });
+        node.style.top = `${((y / pageHeight) * 100).toFixed(2)}%`;
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        const textHeight = range.getBoundingClientRect().height;
+        placed.push({ left, top, width, end: cover[1] + cover[3], bottom: y + textHeight });
+      });
   }
 
   // Đặt các khối đã dịch lên trang trống cho đến khi trang hoàn chỉnh thay vào.
@@ -876,17 +906,19 @@
       text.style.fontWeight = block.bold ? "700" : "400";
       text.style.fontStyle = block.italic ? "italic" : "normal";
       text.style.textAlign = block.align || "left";
+      text.style.textIndent = `${(block.indent || 0) * 100}cqw`;
+      text.style.paddingLeft = `${Math.max(0, -(block.indent || 0)) * 100}cqw`;
+      text.style.textDecoration = block.underlined ? "underline" : "none";
       placeOnPage(text, block.rect);
+      text.style.minHeight = text.style.height;
+      text.style.height = "auto";
+      text.dataset.rect = JSON.stringify(block.rect);
+      text.dataset.cover = JSON.stringify(block.cover);
       draft.appendChild(text);
 
       // `cqw` tính theo chiều rộng trang, nên chữ giữ đúng tỉ lệ khi phóng to
-      let size = block.font_size * 100;
-      const smallest = size * 0.5;
-      text.style.fontSize = `${size}cqw`;
-      while (size > smallest && text.scrollHeight > text.clientHeight + 1) {
-        size *= 0.94;
-        text.style.fontSize = `${size}cqw`;
-      }
+      text.style.fontSize = `${block.font_size * 100}cqw`;
+      pushDraftBlocksDown(draft);
     });
     labelWaitingPages("Đang dịch trang này...", "Chờ dịch");
   }

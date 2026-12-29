@@ -57,6 +57,7 @@ def _page_to_dict(page: PdfPageMeta) -> dict[str, Any]:
         "page_number": page.page_number,
         "width": page.width,
         "height": page.height,
+        "original_height": page.original_height,
         "boxes": [
             {"index": b.index, "orig": list(b.orig_norm_rect), "trans": list(b.trans_norm_rect)}
             for b in page.boxes

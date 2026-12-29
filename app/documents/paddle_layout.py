@@ -23,7 +23,6 @@ from pathlib import Path
 from typing import Any, Literal
 
 from app.core.config import PaddleLayoutSettings
-from app.documents.batch_translator import is_translatable_segment
 
 # Lưu model PaddleX / PP-DocLayout trong `<thư mục dự án>/.paddlex_cache`
 # để máy chủ không có mạng hoặc tài khoản bị giới hạn quyền vẫn chạy được ngay.
@@ -100,16 +99,6 @@ class PaddleLayoutRegion:
     score: float
 
 
-@dataclass(slots=True)
-class ScannedOcrBlock:
-    rect: Any  # pymupdf.Rect theo tọa độ điểm của trang PDF
-    text: str
-    font_size: float
-    is_bold: bool
-    align: str
-    bg_fill_rgb: tuple[float, float, float]
-    ink_color_hex: str
-
 
 _LAYOUT_LOCK = threading.Lock()
 _LAYOUT_MODELS: dict[str, Any] = {}
@@ -117,18 +106,7 @@ _LAYOUT_UNAVAILABLE = False
 
 _OCR_LOCK = threading.Lock()
 _OCR_MODELS: dict[str, Any] = {}
-_OCR_UNAVAILABLE = False
-
-
-def is_paddle_available() -> bool:
-    """True nếu môi trường hiện tại dùng được `paddle` và `paddleocr`."""
-    try:
-        import paddle  # noqa: F401
-        import paddleocr  # noqa: F401
-
-        return True
-    except Exception:
-        return False
+_OCR_UNAVAILABLE: set[str] = set()
 
 
 def _get_layout_detector(model_name: str) -> Any | None:
@@ -158,63 +136,41 @@ def _get_layout_detector(model_name: str) -> Any | None:
             return None
 
 
-def _ocr_lang_for_source(source_lang: str) -> str:
-    mapping = {
-        "en": "en",
-        "vi": "vi",
-        "ja": "japan",
-        "ko": "korean",
-        "zh-CN": "ch",
-        "zh-TW": "chinese_cht",
-    }
-    return mapping.get(source_lang, "ch")
+def _ocr_model_for_source(source_lang: str) -> str:
+    """Model nhận chữ theo hệ chữ; tiếng Trung, Nhật, Anh dùng chung một model."""
+    scripts = {
+        "vi": "latin", "fr": "latin", "de": "latin", "es": "latin", "it": "latin", "pt": "latin",
+        "ko": "korean", "ru": "eslav", "ar": "arabic", "th": "th", "hi": "devanagari",
+    }  # fmt: skip
+    script = scripts.get(source_lang)
+    return f"{script}_PP-OCRv5_mobile_rec" if script else "PP-OCRv5_mobile_rec"
 
 
 def _get_ocr_engine(source_lang: str) -> Any | None:
-    global _OCR_UNAVAILABLE
-    if _OCR_UNAVAILABLE:
-        return None
-
-    ocr_lang = _ocr_lang_for_source(source_lang)
+    model = _ocr_model_for_source(source_lang)
     with _OCR_LOCK:
-        if ocr_lang in _OCR_MODELS:
-            return _OCR_MODELS[ocr_lang]
-        try:
-            from paddleocr import PaddleOCR
-
-            try:
-                # Bộ PP-OCRv5 mobile chạy nhanh trên CPU (nhanh hơn bản server/medium khoảng 8,5 lần)
-                if source_lang in {"auto", "en", "zh-CN", "ja"}:
-                    engine = PaddleOCR(
-                        text_detection_model_name="PP-OCRv5_mobile_det",
-                        text_recognition_model_name="PP-OCRv5_mobile_rec",
-                        use_doc_orientation_classify=False,
-                        use_doc_unwarping=False,
-                        use_textline_orientation=False,
-                        enable_mkldnn=False,
-                    )
-                else:
-                    engine = PaddleOCR(
-                        lang=ocr_lang,
-                        use_doc_orientation_classify=False,
-                        use_doc_unwarping=False,
-                        use_textline_orientation=False,
-                        enable_mkldnn=False,
-                    )
-            except TypeError:
-                # Cách gọi tương thích với PaddleOCR 2.x
-                engine = PaddleOCR(
-                    use_angle_cls=False,
-                    lang=ocr_lang,
-                    show_log=False,
-                    enable_mkldnn=False,
-                )
-            _OCR_MODELS[ocr_lang] = engine
-            return engine
-        except Exception as exc:
-            logger.warning("PaddleOCR engine unavailable for scanned PDF fallback: %s", exc)
-            _OCR_UNAVAILABLE = True
+        if model in _OCR_UNAVAILABLE:
             return None
+        if model in _OCR_MODELS:
+            return _OCR_MODELS[model]
+        options = {
+            "text_detection_model_name": "PP-OCRv5_mobile_det",
+            "text_recognition_model_name": model,
+            "use_doc_orientation_classify": False,
+            "use_doc_unwarping": False,
+            "use_textline_orientation": False,
+        }
+        # onnxruntime đọc nhanh gấp khoảng 5 lần Paddle trên CPU; thiếu nó thì vẫn đọc được bằng Paddle
+        for speed in ({"engine": "onnxruntime"}, {"enable_mkldnn": False}):
+            try:
+                from paddleocr import PaddleOCR
+
+                _OCR_MODELS[model] = PaddleOCR(**options, **speed)
+                return _OCR_MODELS[model]
+            except Exception as exc:  # noqa: BLE001 - thử cách chạy kế tiếp
+                logger.warning("PaddleOCR engine %s failed for %s: %s", speed, model, exc)
+        _OCR_UNAVAILABLE.add(model)
+        return None
 
 
 def render_page_rgb_array(page: Any, dpi: int = 144) -> tuple[Any, float, float]:
@@ -362,12 +318,15 @@ def _sample_region_colors(
     if max_dist < 35.0:
         return bg_rgb, "#111111"
 
-    ink_mask = dists >= max(30.0, float(np.percentile(dists, 88)))
+    # Mép chữ bị nhòe nên nhạt hơn: chỉ lấy phần lõi của nét
+    ink_mask = dists >= max_dist * 0.8
     ink_pixels = flat[ink_mask]
     if ink_pixels.size == 0:
         return bg_rgb, "#111111"
     ink_med = np.median(ink_pixels, axis=0)
     ir, ig, ib = int(ink_med[0]), int(ink_med[1]), int(ink_med[2])
+    if max(ir, ig, ib) < 110 and max(ir, ig, ib) - min(ir, ig, ib) < 25:
+        return bg_rgb, "#111111"  # Mực đen
     return bg_rgb, f"#{ir:02x}{ig:02x}{ib:02x}"
 
 
@@ -422,169 +381,3 @@ def _parse_ocr_lines(raw_ocr: Any) -> list[tuple[tuple[float, float, float, floa
         ys = [float(p[1]) for p in pts]
         lines.append(((min(xs), min(ys), max(xs), max(ys)), s_txt, sc))
     return lines
-
-
-def extract_scanned_page_ocr_sync(
-    page: Any,
-    layout_regions: list[PaddleLayoutRegion],
-    settings: PaddleLayoutSettings,
-    *,
-    source_lang: str = "auto",
-    pre_rendered: tuple[Any, float, float] | None = None,
-) -> list[ScannedOcrBlock]:
-    """Đọc và gom các khối chữ trên trang PDF scan bằng `PaddleOCR` + `PP-DocLayout`."""
-    if not settings.enabled or not settings.ocr_scanned_pdf:
-        return []
-
-    ocr_engine = _get_ocr_engine(source_lang)
-    if ocr_engine is None:
-        return []
-
-    import pymupdf
-
-    try:
-        rgb, scale_x, scale_y = pre_rendered or render_page_rgb_array(
-            page, dpi=settings.render_dpi
-        )
-        bgr = rgb[:, :, ::-1].copy()
-        if hasattr(ocr_engine, "predict"):
-            raw_ocr = list(ocr_engine.predict(bgr))
-        else:
-            raw_ocr = ocr_engine.ocr(bgr, cls=False)
-        parsed = _parse_ocr_lines(raw_ocr)
-    except Exception as exc:
-        logger.warning("PaddleOCR failed on scanned page: %s", exc)
-        return []
-
-    if not parsed:
-        return []
-
-    p_x0 = float(page.rect.x0)
-    p_y0 = float(page.rect.y0)
-
-    # Đổi khung OCR từ điểm ảnh sang tọa độ PDF và khớp với khung đoạn văn của PP-DocLayout
-    text_regions = [
-        reg for reg in layout_regions if reg.kind in {"title", "text", "header_footer"}
-    ]
-    protected_regions = [reg for reg in layout_regions if reg.kind == "protected"]
-
-    ocr_items: list[dict[str, Any]] = []
-    for (px0, py0, px1, py1), txt, sc in parsed:
-        if sc < 0.45:
-            continue
-        rx0 = p_x0 + px0 / scale_x
-        ry0 = p_y0 + py0 / scale_y
-        rx1 = p_x0 + px1 / scale_x
-        ry1 = p_y0 + py1 / scale_y
-        r_pt = pymupdf.Rect(rx0, ry0, rx1, ry1) & page.rect
-        if r_pt.is_empty or r_pt.height < 4.0:
-            continue
-
-        cx = (r_pt.x0 + r_pt.x1) * 0.5
-        cy = (r_pt.y0 + r_pt.y1) * 0.5
-
-        # Bỏ chữ OCR nhiễu trong vùng công thức/biểu đồ/con dấu, trừ khi nằm trong vùng chữ hoặc chú thích
-        best_reg: PaddleLayoutRegion | None = None
-        best_area = float("inf")
-        for reg in text_regions:
-            if (reg.rect.x0 - 2.0) <= cx <= (reg.rect.x1 + 2.0) and (
-                reg.rect.y0 - 2.0
-            ) <= cy <= (reg.rect.y1 + 2.0):
-                area = reg.rect.width * reg.rect.height
-                if area < best_area:
-                    best_area = area
-                    best_reg = reg
-
-        if best_reg is None and any(
-            pr.rect.x0 <= cx <= pr.rect.x1 and pr.rect.y0 <= cy <= pr.rect.y1
-            for pr in protected_regions
-        ):
-            continue
-
-        ocr_items.append(
-            {
-                "rect": r_pt,
-                "px": (int(px0), int(py0), int(px1), int(py1)),
-                "text": txt,
-                "reg": best_reg,
-            }
-        )
-
-    if not ocr_items:
-        return []
-
-    # Gom các dòng OCR cùng một vùng đoạn văn (dòng trong bảng hoặc ngoài khung thì để riêng)
-    by_region: dict[int, list[dict[str, Any]]] = {}
-    unboxed: list[dict[str, Any]] = []
-    for it in ocr_items:
-        reg = it["reg"]
-        if reg is not None:
-            by_region.setdefault(reg.region_id, []).append(it)
-        else:
-            unboxed.append(it)
-
-    grouped: list[tuple[list[dict[str, Any]], PaddleLayoutRegion | None]] = []
-    for _rid, items in by_region.items():
-        items.sort(key=lambda x: (round(x["rect"].y0, 1), round(x["rect"].x0, 1)))
-        grouped.append((items, items[0]["reg"]))
-
-    # Gộp các dòng OCR ngoài khung nằm sát nhau theo chiều dọc trong cùng cột
-    unboxed.sort(key=lambda x: (round(x["rect"].y0, 1), round(x["rect"].x0, 1)))
-    open_cols: list[list[dict[str, Any]]] = []
-    for it in unboxed:
-        attached = False
-        for col in reversed(open_cols):
-            prev_r = col[-1]["rect"]
-            cur_r = it["rect"]
-            v_gap = cur_r.y0 - prev_r.y1
-            same_left = abs(cur_r.x0 - prev_r.x0) <= 14.0
-            h_overlap = min(cur_r.x1, prev_r.x1) - max(cur_r.x0, prev_r.x0)
-            if (
-                cur_r.y0 >= prev_r.y0 + prev_r.height * 0.5
-                and -3.0 <= v_gap <= prev_r.height * 0.65
-                and same_left
-                and h_overlap > 4.0
-            ):
-                col.append(it)
-                attached = True
-                break
-        if not attached:
-            open_cols.append([it])
-    for col in open_cols:
-        grouped.append((col, None))
-
-    grouped.sort(key=lambda g: (round(g[0][0]["rect"].y0, 1), round(g[0][0]["rect"].x0, 1)))
-
-    blocks: list[ScannedOcrBlock] = []
-    for lines_grp, reg in grouped:
-        joined = " ".join(x["text"].strip() for x in lines_grp if x["text"].strip())
-        if not is_translatable_segment(joined):
-            continue
-
-        u_rect = pymupdf.Rect(lines_grp[0]["rect"])
-        px0 = min(x["px"][0] for x in lines_grp)
-        py0 = min(x["px"][1] for x in lines_grp)
-        px1 = max(x["px"][2] for x in lines_grp)
-        py1 = max(x["px"][3] for x in lines_grp)
-        for x in lines_grp[1:]:
-            u_rect |= x["rect"]
-
-        median_h = sorted(float(x["rect"].height) for x in lines_grp)[len(lines_grp) // 2]
-        est_font_size = max(7.0, min(36.0, median_h * 0.76))
-        is_title = reg is not None and reg.kind == "title"
-        align = "center" if (is_title and u_rect.width < page.rect.width * 0.75) else "left"
-        bg_rgb, ink_hex = _sample_region_colors(rgb, px0, py0, px1, py1)
-
-        blocks.append(
-            ScannedOcrBlock(
-                rect=u_rect,
-                text=joined,
-                font_size=est_font_size,
-                is_bold=is_title,
-                align=align,
-                bg_fill_rgb=bg_rgb,
-                ink_color_hex=ink_hex,
-            )
-        )
-
-    return blocks

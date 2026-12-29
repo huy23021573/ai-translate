@@ -10,8 +10,11 @@ from __future__ import annotations
 import html
 import re
 import unicodedata
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any
+
+from app.documents.math_pictures import picture_tag
 
 MATH_TOKEN_RE = re.compile(r"\{\{\s*m(\d+)\s*\}\}")
 _ADJACENT_TOKENS_RE = re.compile(r"\{\{m(\d+)\}\}(\s*)\{\{m(\d+)\}\}")
@@ -53,7 +56,7 @@ def _clean(text: str) -> str:
     return unicodedata.normalize("NFC", text)
 
 
-def _is_math_font(span: dict[str, Any]) -> bool:
+def is_math_span(span: dict[str, Any]) -> bool:
     return bool(_MATH_FONT_RE.search(str(span.get("font") or "")))
 
 
@@ -106,6 +109,8 @@ def _build(pieces: list[tuple[str, dict[str, Any]]], size: float, baseline: floa
         markup.append(f"<{level}>{body.strip()}</{level}>" if level else body)
         plain.append(cleaned.strip() if level else cleaned)
     joined = re.sub(r"\s+(?=<su[bp]>)", "", "".join(markup)).strip()
+    if any("unreadable_on" in span for _, span in pieces):
+        joined = picture_tag([span for text, span in pieces if text.strip()], size, baseline)
     return InlineMath(joined, "".join(plain).strip())
 
 
@@ -131,7 +136,7 @@ def tokenize_spans(
             pieces[i - 1], pieces[i] = pieces[i], pieces[i - 1]
     main = max(
         [p for p in pieces if p[0].strip()] or pieces,
-        key=lambda p: (round(float(p[1].get("size") or 0)), not _is_math_font(p[1]), len(p[0])),
+        key=lambda p: (round(float(p[1].get("size") or 0)), not is_math_span(p[1]), len(p[0])),
     )[1]
     size, baseline = float(main.get("size") or 10.0), _baseline(main)
 
@@ -141,7 +146,7 @@ def tokenize_spans(
     kinds: list[str] = []
     for text, span in pieces:
         words = text.strip()
-        if words and (_is_math_font(span) or (_small(span) and _NOTE_MARK_RE.match(words))):
+        if words and (is_math_span(span) or (_small(span) and _NOTE_MARK_RE.match(words))):
             kinds.append("math")
         elif _MATH_FILLER_RE.match(text) or (_small(span) and len(text.strip()) <= 4):
             kinds.append("filler")
@@ -220,10 +225,6 @@ def fraction(top: str, bottom: str, store: list[InlineMath]) -> str:
     return f"{{{{m{len(store)}}}}}"
 
 
-def is_math_span(span: dict[str, Any]) -> bool:
-    return _is_math_font(span)
-
-
 def renumber(text: str, store: list[InlineMath]) -> tuple[str, list[InlineMath]]:
     """Gộp các công thức kề nhau và đánh số lại mã của một đoạn từ 1."""
     items = list(store)
@@ -255,6 +256,45 @@ def restore(text: str, math: list[InlineMath], *, markup: bool) -> str:
         return math[index].markup if markup else math[index].plain
 
     return MATH_TOKEN_RE.sub(_put, text)
+
+
+def _loose_pattern(item: InlineMath) -> str:
+    """Biểu thức tìm công thức viết bằng chữ thường, kể cả khi model viết `d_{model}` hay `0,1`."""
+    parts: list[str] = []
+    for part in re.split(r"(</?su[bp]>)", re.sub(r"</?i>", "", item.markup)):
+        if part.startswith("<su"):
+            parts.append(r"\s*[_^]?\{?\s*")
+        elif part.startswith("</su"):
+            parts.append(r"(?:\s*\})?\s*")
+        else:
+            letters = [re.escape(ch) for ch in html.unescape(part) if not ch.isspace()]
+            parts.append(r"\s*".join("[.,]" if ch == r"\." else ch for ch in letters))
+    # Khoảng trắng ở cuối là của câu, không phải của công thức
+    body = re.sub(r"(?:\\s\*)+$", "", "".join(parts))
+    return rf"(?<![\w$])\$?{body}\$?(?!\w)"
+
+
+def reattach(text: str, math: list[InlineMath]) -> str:
+    """Thay công thức viết thẳng trong bản dịch bằng mã của nó, để vẽ lại đủ chỉ số trên/dưới."""
+    waiting: dict[str, list[int]] = {}
+    for index, item in enumerate(math, start=1):
+        if "<su" in item.markup:
+            waiting.setdefault(_loose_pattern(item), []).append(index)
+    if not waiting:
+        return text
+    patterns = sorted(waiting, key=len, reverse=True)
+    finder = re.compile("|".join(f"({pattern})" for pattern in patterns))
+    found = Counter(match.lastindex for match in finder.finditer(text))
+    left = {n: iter(waiting[pattern]) for n, pattern in enumerate(patterns, start=1)}
+
+    def _token(match: re.Match[str]) -> str:
+        which = match.lastindex or 0
+        # Nhiều chỗ khớp hơn số công thức: có chỗ chỉ là chữ thường trông giống (`10⁶` và 106)
+        if found[which] > len(waiting[patterns[which - 1]]):
+            return match.group(0)
+        return f"{{{{m{next(left[which])}}}}}"
+
+    return finder.sub(_token, text)
 
 
 def same_tokens(source: str, translated: str) -> bool:
