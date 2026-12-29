@@ -84,6 +84,24 @@ class TestPostprocess(unittest.TestCase):
             ["cuộc", "họp"],
         )
 
+    def test_wrong_weekday_is_corrected_from_the_source(self) -> None:
+        for source, wrong, right in (
+            ("Wednesday, November 1", "Thứ Ba, ngày 1 tháng 11", "Thứ Tư, ngày 1 tháng 11"),
+            ("水曜日と金曜日", "thứ Tư và thứ Bảy", "thứ Tư và thứ Sáu"),
+            ("am Sonntag", "vào thứ Hai", "vào chủ nhật"),
+            # "Thứ ba" ở đây là "điều thứ ba", không phải ngày trong tuần
+            ("Third, on Monday", "Thứ ba, vào thứ Hai", "Thứ ba, vào thứ Hai"),
+        ):
+            self.assertEqual(clean_translation_output(wrong, source_text=source), right)
+
+    def test_punctuation_added_by_the_model_is_removed(self) -> None:
+        for source, wrong, right in (
+            ("The corpus of", "Tập ngữ liệu của...", "Tập ngữ liệu của"),
+            ("and so on...", "và vân vân...", "và vân vân..."),
+            ("PatentMT（データ）", "PatentMT( dữ liệu)", "PatentMT (dữ liệu)"),
+        ):
+            self.assertEqual(clean_translation_output(wrong, source_text=source), right)
+
 
 if __name__ == "__main__":
     unittest.main()

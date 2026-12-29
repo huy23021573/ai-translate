@@ -8,7 +8,8 @@ import pymupdf
 
 from app.documents.batch_translator import BatchSegmentTranslator
 from app.documents.options import TranslationOptions
-from app.documents.pdf_translator import _PdfTextSlot, _plan_reading_order, _split_by_lengths
+from app.documents.pdf_slots import _PdfTextSlot
+from app.documents.pdf_translator import _plan_reading_order, _split_by_lengths
 from app.models.schemas import TranslateRequest
 from app.pipeline.academic import (
     capitalize_heading,
@@ -159,3 +160,70 @@ class TestAcademicPipeline(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_citation_cut_short_by_the_model_is_restored() -> None:
+    from app.pipeline.academic import missing_numbers, restore_citations
+
+    source = "この部分を定式化してきた [3, 4]．このタスクは"
+    broken = "Chúng tôi đã hình thức hóa phần này [3, Nhiệm vụ này"
+    assert missing_numbers(source, broken) == ["[3, 4]"]
+    fixed = restore_citations(source, broken)
+    assert fixed == "Chúng tôi đã hình thức hóa phần này [3, 4]. Nhiệm vụ này"
+    assert missing_numbers(source, fixed) == []
+    assert restore_citations(source, fixed) == fixed
+
+
+def test_earlier_translations_sharing_terms_are_shown_to_the_model() -> None:
+    from app.documents.batch_translator import similar_translations
+
+    earlier = [
+        ("対訳コーパスを用いて翻訳モデルを訓練する", "Huấn luyện mô hình dịch bằng ngữ liệu song ngữ"),
+        ("本研究の貢献は以下の通りである。", "Đóng góp của nghiên cứu như sau."),
+    ]
+    shown = similar_translations("対訳コーパスの翻訳モデル", earlier)
+    assert "ngữ liệu song ngữ" in shown and "Đóng góp" not in shown
+    assert similar_translations("Completely different words", earlier) == ""
+
+
+def test_long_paragraph_is_offered_sentence_by_sentence() -> None:
+    from app.documents.batch_translator import similar_translations
+
+    source = "The annotation guidelines were written by experts. " + "Weather conditions stayed mild throughout. " * 6
+    translated = "Hướng dẫn chú thích do chuyên gia viết. " + "Thời tiết ôn hòa suốt thời gian đó. " * 6
+    shown = similar_translations("annotation guidelines", [(source.strip(), translated.strip())])
+    assert shown == "The annotation guidelines were written by experts.\n=> Hướng dẫn chú thích do chuyên gia viết."
+
+
+def test_glossary_terms_are_repeated_next_to_the_batch(monkeypatch) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from app.documents import batch_translator
+
+    seen = []
+
+    class Provider:
+        supports_streaming = False
+
+        async def translate(self, request):
+            seen.append(request.retry_note)
+            return SimpleNamespace(
+                translated_text="", provider_name="p", model_name="m", input_tokens=1, output_tokens=1
+            )
+
+    class Attempts:
+        def __init__(self, router, decision) -> None: ...
+
+        async def call(self, send):
+            return SimpleNamespace(result=await send(Provider()), fallback_triggered=False)
+
+    monkeypatch.setattr(batch_translator, "ProviderAttempts", Attempts)
+    translator = batch_translator.BatchSegmentTranslator(SimpleNamespace(router=None))
+    asyncio.run(
+        translator._call_batch_provider(
+            batch=[(0, "特許")], decision=SimpleNamespace(is_private=True), source_lang="ja",
+            target_lang="vi", tone="", glossary_section="", strict_terms={"特許": "bằng sáng chế"},
+        )
+    )
+    assert '"特許" là "bằng sáng chế"' in seen[0]

@@ -6,17 +6,21 @@ import pymupdf
 
 from app.documents.inline_math import (
     InlineMath,
+    reattach,
     renumber,
     restore,
     same_tokens,
     shift_tokens,
     tokenize_spans,
 )
-from app.documents.pdf_translator import (
-    _extract_page_slots,
-    _join_fractions,
-    _join_inline_fragments,
+from app.documents.math_pictures import (
+    UNREADABLE,
+    add_pictures,
+    mark_unreadable_fonts,
+    picture_tag,
 )
+from app.documents.pdf_lines import _join_fractions, _join_inline_fragments
+from app.documents.pdf_slots import _extract_page_slots
 from app.pipeline.postprocess import has_broken_formulas
 
 
@@ -181,3 +185,104 @@ def test_borderless_table_rows_keep_their_own_label() -> None:
     assert [t for t in texts if "system" in t] == [
         "Baseline system", "Recurrent system", "Proposed system",
     ]
+
+
+_D_MODEL = InlineMath("<i>d</i><sub><i>m</i><i>o</i><i>d</i><i>e</i><i>l</i></sub> = 1024", "dmodel = 1024")
+
+
+def test_formula_written_out_by_the_model_gets_its_scripts_back() -> None:
+    for written in ("dmodel = 1024", "dmodel=1024", "d_model = 1024", "$d_{model} = 1024$"):
+        text = reattach(f"mô hình 4 lớp, với {written} trên tập dữ liệu", [_D_MODEL])
+        assert text == "mô hình 4 lớp, với {{m1}} trên tập dữ liệu", written
+
+
+def test_reattach_leaves_lookalike_words_and_numbers() -> None:
+    power = InlineMath("10<sup>6</sup>", "106")
+    assert reattach("có 106 mẫu và 106 bước", [power]) == "có 106 mẫu và 106 bước"
+    assert reattach("số 1064 và x1064", [power]) == "số 1064 và x1064"
+    assert reattach("biến x thường", [InlineMath("<i>x</i>", "x")]) == "biến x thường"
+
+
+def test_reattach_handles_several_formulas() -> None:
+    first = InlineMath("<i>m</i><sub>1</sub>", "m1")
+    second = InlineMath("<i>m</i><sub>1</sub> = 0.5", "m1 = 0.5")
+    assert reattach("với m1 = 0,5 và m1 nhỏ", [first, second]) == "với {{m2}} và {{m1}} nhỏ"
+
+
+def test_page_keeps_the_subscript_when_the_model_drops_the_token() -> None:
+    import asyncio
+
+    from app.documents.pdf_translator import translate_pdf_bytes
+
+    class _DropsTokens:
+        async def translate_segments(self, segments, **_):
+            return [f"Đã dịch: {text.replace('{{m1}}', '')}" for text in segments], None
+
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((60, 100), "We trained the model with ", fontsize=10)
+    page.insert_text((190, 100), "d", fontsize=10, fontname="symb")
+    page.insert_text((196, 102), "2", fontsize=6)
+    out = asyncio.run(translate_pdf_bytes(doc.tobytes(), batch_translator=_DropsTokens()))[0]
+    spans = [
+        span
+        for block in pymupdf.open(stream=out)[0].get_text("dict")["blocks"]
+        for line in block.get("lines", [])
+        for span in line["spans"]
+    ]
+    assert any(span["text"].strip() == "2" and span["size"] < 8 for span in spans)
+
+
+def test_math_font_with_broken_codes_becomes_a_picture_of_the_original() -> None:
+    page = pymupdf.open().new_page()
+    page.insert_text((50, 100), "x", fontsize=12)
+    broken = {**_span("CambriaMath", 12, 100, 50), "text": "\x02"}
+    same_font = {**_span("CambriaMath", 12, 100, 56), "text": "2"}
+    word = {**_span("Times", 12, 100, 70), "text": "abc"}
+    mark_unreadable_fonts(page, [broken, same_font, word], lambda span: "Math" in span["font"])
+    assert broken["text"] == UNREADABLE and "unreadable_on" in same_font and "unreadable_on" not in word
+
+    archive, done = pymupdf.Archive(), set()
+    tag = picture_tag([word, broken, same_font], 12, 100)
+    add_pictures(tag, page.parent, archive, done)
+    assert len(done) == 1 and archive.has_entry(next(iter(done)))
+
+
+def test_standalone_formula_with_function_names_is_left_alone() -> None:
+    def texts(*parts: tuple[str, str]) -> list[str]:
+        page = pymupdf.open().new_page()
+        x = 80.0
+        for text, font in parts:
+            page.insert_text((x, 100), text, fontsize=11, fontname=font)
+            x += pymupdf.get_text_length(text, fontname=font, fontsize=11)
+        return [slot.text for slot in _extract_page_slots(page, 0)]
+
+    assert texts(("\u03b2\u03b8 ", "symb"), ("log p", "tiro"), ("\u03b2", "symb")) == []
+    assert texts(("\u03b2\u03b8 ", "symb"), ("log file of", "tiro"), ("\u03b2", "symb")) != []
+
+
+def test_fraction_with_a_picture_bar_is_kept_whole() -> None:
+    """PDF cũ vẽ gạch phân số bằng ảnh mỏng, và dòng chữ phía trên nằm sát tử số."""
+    import pymupdf
+
+    from app.documents.inline_math import is_math_span
+    from app.documents.math_pictures import _stacked_parts, image_bars
+
+    page = pymupdf.open().new_page(width=400, height=300)
+    dot = pymupdf.Pixmap(pymupdf.csGRAY, pymupdf.IRect(0, 0, 4, 4))
+    dot.clear_with(0)
+    page.insert_image(pymupdf.Rect(100, 100, 110, 100.5), pixmap=dot, keep_proportion=False)
+    bars = image_bars(page)
+    assert len(bars) == 1
+
+    def _span(text, x0, x1, base, size, font="CMMI8"):
+        return {"text": text, "font": font, "size": size, "flags": 0,
+                "origin": (x0, base), "bbox": (x0, base - size * 0.75, x1, base + size * 0.25)}
+
+    spans = [
+        _span("gradient", 85, 125, 88.8, 12.0, "CMTI12"),
+        _span("n", 102, 107, 98.5, 8.0),
+        _span("2T", 100, 109, 107.5, 8.0),
+        _span("where", 80, 118, 117.8, 12.0, "CMTI12"),
+    ]
+    assert [s["text"] for s in _stacked_parts(bars[0], spans, is_math_span)] == ["n", "2T"]

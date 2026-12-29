@@ -10,7 +10,7 @@ import pymupdf
 import pytest
 
 from app.documents.batch_translator import BatchTranslationStats
-from app.documents.docx_translator import _apply_translated_slot, _extract_paragraph_slot
+from app.documents.docx_paragraph import read_paragraph, write_paragraph
 from app.documents.inline_math import tokenize_spans
 from app.documents.inline_tags import (
     bold_pieces,
@@ -20,7 +20,8 @@ from app.documents.inline_tags import (
     to_markdown,
 )
 from app.documents.page_text import _letter_of, read_page_text
-from app.documents.pdf_translator import _extract_page_slots, translate_pdf_bytes
+from app.documents.pdf_slots import _extract_page_slots
+from app.documents.pdf_translator import translate_pdf_bytes
 
 
 class _Translator:
@@ -155,10 +156,10 @@ def test_word_bold_survives_translation() -> None:
     paragraph.add_run("Article 1.").bold = True
     paragraph.add_run(" The buyer pays within ")
     paragraph.add_run("30 days").bold = True
-    slot = _extract_paragraph_slot(paragraph)
+    slot = read_paragraph(paragraph)
     marked, numbers = to_markdown(slot.serialized_text)
     assert marked == "**Article 1.** The buyer pays within **30 days**"
-    _apply_translated_slot(
+    write_paragraph(
         slot, from_markdown("**Điều 1.** Bên mua trả trong **30 ngày**", numbers, marked)
     )
     assert paragraph.text == "Điều 1. Bên mua trả trong 30 ngày"
@@ -171,15 +172,15 @@ def test_word_bold_survives_many_styles_and_tabs() -> None:
     many.add_run("Note:").bold = True
     for n in range(10):
         many.add_run(f" word{n}").italic = bool(n % 2)
-    slot = _extract_paragraph_slot(many)
+    slot = read_paragraph(many)
     assert strip_tags(slot.serialized_text) == many.text
     assert slot.serialized_text.startswith("<r100>Note:</r100>")
 
     tabbed = document.add_paragraph()
     tabbed.add_run("Party A:\t")
     tabbed.add_run("Sunrise Company").bold = True
-    slot = _extract_paragraph_slot(tabbed)
-    _apply_translated_slot(slot, "Bên A:\tCông ty Bình Minh")
+    slot = read_paragraph(tabbed)
+    write_paragraph(slot, "Bên A:\tCông ty Bình Minh")
     assert tabbed.text == "Bên A:\tCông ty Bình Minh"
     assert _bold_text(tabbed).strip() == "Công ty Bình Minh"
     document.save(io.BytesIO())

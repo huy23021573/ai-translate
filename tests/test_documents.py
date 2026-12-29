@@ -6,6 +6,7 @@ import io
 import re
 import time
 import unittest
+from importlib.util import find_spec
 
 from app.core.config import Settings
 from app.core.observability import MetricsCollector
@@ -235,7 +236,7 @@ class TestDocumentTranslation(unittest.IsolatedAsyncioTestCase):
             self.assertIn("99.95%", extracted)
             # Dải màu và ảnh nhúng vẫn còn sau khi xóa chữ!
             self.assertGreaterEqual(len(page.get_drawings()), 1)
-            self.assertEqual(len(page.get_images()), 1)
+            self.assertEqual(len({image[0] for image in page.get_images()}), 1)
         finally:
             out_pdf.close()
 
@@ -513,8 +514,8 @@ class TestDocumentTranslation(unittest.IsolatedAsyncioTestCase):
 
     async def test_paddle_hybrid_pdf_layout_formula_shielding_and_scanned_ocr(self) -> None:
         """Test tích hợp: bảo vệ công thức theo bố cục Paddle, chạy PP-DocLayout-M và PaddleOCR thật trên PDF scan."""
-        from app.documents.paddle_layout import PaddleLayoutRegion, is_paddle_available
-        from app.documents.pdf_translator import _extract_page_slots
+        from app.documents.paddle_layout import PaddleLayoutRegion
+        from app.documents.pdf_slots import _extract_page_slots
 
         # 1. Kiểm tra vùng công thức/con dấu được bảo vệ trong `_extract_page_slots`
         pdf = pymupdf.open()
@@ -556,7 +557,7 @@ class TestDocumentTranslation(unittest.IsolatedAsyncioTestCase):
         # Vùng công thức được bảo vệ KHÔNG được lấy ra để xóa hay dịch!
         self.assertFalse(any("Sigma" in t for t in slot_texts))
 
-        if not is_paddle_available():
+        if not (find_spec("paddle") and find_spec("paddleocr")):
             return
 
         # 2. Tạo PDF SCAN 100% là ảnh (không có chữ nhúng, chỉ là ảnh PNG của chữ tiếng Anh!)

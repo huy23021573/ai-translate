@@ -79,6 +79,12 @@ class TestFidelityChecks(unittest.TestCase):
         src = "Please send me the report.\nDocker, Redis, GitHub, FastAPI, Kubernetes"
         self.assertEqual(find_untranslated_lines(src, src), ["Please send me the report."])
 
+    def test_title_case_sentence_is_not_mistaken_for_a_name(self) -> None:
+        for title in ("Attention Is All You Need", "Learning to Rank with Neural Networks"):
+            self.assertEqual(find_untranslated_lines(title, title), [title])
+        for name in ("Bank of New York Mellon", "Center for Research on Language", "Ting Sun, Cheng Cui"):
+            self.assertEqual(find_untranslated_lines(name, name), [])
+
     def test_truncated(self) -> None:
         self.assertTrue(looks_truncated("word " * 60, "từ", target_lang="vi"))
         self.assertFalse(looks_truncated("word " * 60, "từ " * 60, target_lang="vi"))
@@ -148,3 +154,11 @@ class TestMixedPipeline(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_retry_note_names_the_untranslated_title():
+    from app.pipeline.postprocess import build_fidelity_retry_note
+
+    note = build_fidelity_retry_note("vi", [], ["Attention Is All You Need"])
+    assert '"Attention Is All You Need"' in note
+    assert "tiêu đề" not in build_fidelity_retry_note("vi")
