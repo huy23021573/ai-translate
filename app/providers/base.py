@@ -6,8 +6,9 @@ import asyncio
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
+from app.prompts.translation_prompt import build_system_prompt, build_user_prompt
 from app.providers.failure_message import describe_failure
 
 ProviderKind = Literal["internal_llm", "public_llm"]
@@ -98,6 +99,11 @@ class StreamDelta:
     model_name: str = ""  # được điền khi nhà cung cấp có thể đổi sang model khác
 
 
+def mock_tokens(*texts: str | None) -> int:
+    """Số token ước chừng khi chạy giả lập."""
+    return max(1, sum(len(text or "") for text in texts) // 4)
+
+
 async def stream_mock_text(text: str, *, input_tokens: int) -> AsyncIterator[StreamDelta]:
     """Phát từng từ của câu trả lời giả lập, như model thật."""
     for idx, part in enumerate(text.split(" ")):
@@ -106,7 +112,7 @@ async def stream_mock_text(text: str, *, input_tokens: int) -> AsyncIterator[Str
     yield StreamDelta(
         text="",
         input_tokens=input_tokens,
-        output_tokens=max(1, len(text) // 4),
+        output_tokens=mock_tokens(text),
         done=True,
     )
 
@@ -121,10 +127,48 @@ class TranslationProvider(ABC):
     is_internal: bool
     supports_streaming: bool
     enabled: bool = True
+    settings: Any
+    client: Any
 
     @property
     def available_models(self) -> list[str]:
         return [self.model_name] if self.model_name else []
+
+    @staticmethod
+    def _instruction_prompts(request: ProviderRequest) -> tuple[str, str]:
+        """Prompt system + user cho các model làm theo lời dặn."""
+        system_prompt = build_system_prompt(
+            source_lang=request.source_lang,
+            target_lang=request.target_lang,
+            tone=request.tone,
+            glossary_section=request.glossary_section,
+            previous_context=request.previous_context,
+            retry_note=request.retry_note,
+        )
+        return system_prompt, build_user_prompt(request.text, target_lang=request.target_lang)
+
+    def _call_args(self, model: str, system_prompt: str | None, user_prompt: str) -> dict[str, Any]:
+        """Các tham số chung khi gọi API kiểu OpenAI."""
+        return {
+            "client": self.client,
+            "provider_name": self.name,
+            "base_url": self.settings.base_url,
+            "api_key": self.settings.api_key,
+            "model": model,
+            "system_prompt": system_prompt,
+            "user_prompt": user_prompt,
+            "temperature": self.settings.temperature,
+            "max_tokens": self.settings.max_tokens,
+        }
+
+    def _mock_result(self, text: str, model: str, *prompts: str | None) -> ProviderResult:
+        return ProviderResult(
+            translated_text=text,
+            provider_name=self.name,
+            model_name=f"mock-{model}",
+            input_tokens=mock_tokens(*prompts),
+            output_tokens=mock_tokens(text),
+        )
 
     @abstractmethod
     async def translate(self, request: ProviderRequest) -> ProviderResult:

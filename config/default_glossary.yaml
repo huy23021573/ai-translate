@@ -42,7 +42,11 @@ terms:
   "stakeholder": "bên liên quan"
   "circle back": "quay lại trao đổi sau"
 
+  # Bằng sáng chế (`patent`) khác với bản quyền (`copyright`)
+  "patent": "bằng sáng chế"
+
   # Tiếng Nhật
+  "特許": "bằng sáng chế"
   "お疲れ様でした": "Hôm nay vất vả rồi"
   "仕様書": "tài liệu đặc tả"
   "本番環境": "môi trường vận hành chính thức (production)"

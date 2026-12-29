@@ -28,4 +28,13 @@ terms:
   "言語処理学会": "Hiệp hội Xử lý Ngôn ngữ Tự nhiên"
   "発表論文集": "Kỷ yếu"
   "国立情報学研究所": "Viện Tin học Quốc gia (NII)"
+  # Tiêu đề cột quá ngắn, model dễ hiểu nhầm (`train` thành tàu hỏa)
+  "train steps": "số bước huấn luyện"
+  "training steps": "số bước huấn luyện"
+  "PPL (dev)": "PPL (tập phát triển)"
+  "BLEU (dev)": "BLEU (tập phát triển)"
+  "BLEU (test)": "BLEU (tập kiểm thử)"
+  "dev/test": "phát triển/kiểm thử"
+  "サブワード": "từ con (subword)"
+  "params": "tham số"
 do_not_translate: [MioGatto, arXMLiv, LaTeXML, MathAlign, PRML, LaTeX, arXiv]

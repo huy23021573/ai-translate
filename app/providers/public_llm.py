@@ -7,13 +7,13 @@ from collections.abc import AsyncIterator
 import httpx
 
 from app.core.config import PublicLLMSettings
-from app.prompts.translation_prompt import build_system_prompt, build_user_prompt
 from app.providers.base import (
     ProviderError,
     ProviderRequest,
     ProviderResult,
     StreamDelta,
     TranslationProvider,
+    mock_tokens,
     stream_mock_text,
 )
 from app.providers.openai_compat import openai_compat_complete, openai_compat_stream
@@ -34,18 +34,6 @@ class PublicLLMProvider(TranslationProvider):
         self.model_name = settings.model
         self.enabled = settings.enabled
 
-    def _build_prompts(self, request: ProviderRequest) -> tuple[str, str]:
-        system_prompt = build_system_prompt(
-            source_lang=request.source_lang,
-            target_lang=request.target_lang,
-            tone=request.tone,
-            glossary_section=request.glossary_section,
-            previous_context=request.previous_context,
-            retry_note=request.retry_note,
-        )
-        user_prompt = build_user_prompt(request.text, target_lang=request.target_lang)
-        return system_prompt, user_prompt
-
     def _validate_api_key(self) -> None:
         if not self.settings.api_key:
             raise ProviderError(
@@ -55,58 +43,32 @@ class PublicLLMProvider(TranslationProvider):
                 reason="auth",
             )
 
-    async def translate(self, request: ProviderRequest) -> ProviderResult:
-        system_prompt, user_prompt = self._build_prompts(request)
+    @staticmethod
+    def _mock_text(request: ProviderRequest) -> str:
+        return f"[VI-PUBLIC-LLM:{request.source_lang}] {request.text}"
 
+    async def translate(self, request: ProviderRequest) -> ProviderResult:
+        prompts = self._instruction_prompts(request)
         if self.backend == "mock":
-            translated = f"[VI-PUBLIC-LLM:{request.source_lang}] {request.text}"
-            return ProviderResult(
-                translated_text=translated,
-                provider_name=self.name,
-                model_name=f"mock-{self.model_name}",
-                input_tokens=max(1, (len(system_prompt) + len(user_prompt)) // 4),
-                output_tokens=max(1, len(translated) // 4),
-            )
+            return self._mock_result(self._mock_text(request), self.model_name, *prompts)
 
         self._validate_api_key()
-        return await openai_compat_complete(
-            client=self.client,
-            provider_name=self.name,
-            base_url=self.settings.base_url,
-            api_key=self.settings.api_key,
-            model=self.settings.model,
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            temperature=(
-                request.temperature_override
-                if request.temperature_override is not None
-                else self.settings.temperature
-            ),
-            max_tokens=self.settings.max_tokens,
-        )
+        args = self._call_args(self.settings.model, *prompts)
+        if request.temperature_override is not None:
+            args["temperature"] = request.temperature_override
+        return await openai_compat_complete(**args)
 
     async def translate_stream(
         self, request: ProviderRequest
     ) -> AsyncIterator[StreamDelta]:
-        system_prompt, user_prompt = self._build_prompts(request)
-
+        prompts = self._instruction_prompts(request)
         if self.backend == "mock":
-            full = f"[VI-PUBLIC-LLM:{request.source_lang}] {request.text}"
-            input_tokens = max(1, (len(system_prompt) + len(user_prompt)) // 4)
-            async for delta in stream_mock_text(full, input_tokens=input_tokens):
+            async for delta in stream_mock_text(
+                self._mock_text(request), input_tokens=mock_tokens(*prompts)
+            ):
                 yield delta
             return
 
         self._validate_api_key()
-        async for delta in openai_compat_stream(
-            client=self.client,
-            provider_name=self.name,
-            base_url=self.settings.base_url,
-            api_key=self.settings.api_key,
-            model=self.settings.model,
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            temperature=self.settings.temperature,
-            max_tokens=self.settings.max_tokens,
-        ):
+        async for delta in openai_compat_stream(**self._call_args(self.settings.model, *prompts)):
             yield delta

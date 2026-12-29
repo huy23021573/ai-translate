@@ -34,7 +34,7 @@ def normalize_for_cache(text: str) -> str:
 
 
 # Tăng số này khi prompt hoặc cách xử lý ngôn ngữ thay đổi, để không dùng lại bản dịch cũ.
-PIPELINE_VERSION = "3"
+PIPELINE_VERSION = "5"
 
 
 def build_cache_key(

@@ -203,6 +203,54 @@ class TranslationService:
             output_tokens=output_tokens,
         )
 
+    def _finish(
+        self,
+        job: _Job,
+        start: float,
+        event: str | None,
+        *,
+        text: str,
+        provider_used: str,
+        model_used: str,
+        cache_hit: bool = False,
+        fallback_triggered: bool = False,
+        cjk_repaired: bool = False,
+        format_warnings: list[str] | None = None,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        chunk_count: int = 1,
+        **log_extra: Any,
+    ) -> dict[str, Any]:
+        """Ghi số liệu và nhật ký `event`; trả về phần kết quả chung của JSON và sự kiện `done`."""
+        tokens = {"input_tokens": input_tokens, "output_tokens": output_tokens}
+        self._record_success(
+            job, provider_used, cache_hit=cache_hit, fallback_triggered=fallback_triggered, **tokens
+        )
+        shared = {
+            "provider_used": provider_used,
+            "cache_hit": cache_hit,
+            "latency_ms": _elapsed_ms(start),
+            "fallback_triggered": fallback_triggered,
+            "cjk_leakage_repaired": cjk_repaired,
+            **tokens,
+        }
+        warnings = list(format_warnings or [])
+        if event:
+            log_translation_event(
+                event,
+                **job.log_fields(),
+                **shared,
+                **log_extra,
+                chunk_count=chunk_count,
+                format_warnings_count=len(warnings),
+            )
+        return {
+            **shared,
+            "translated_text": self._finalize_text(text, job.request),
+            "model_used": model_used,
+            "format_warnings": warnings,
+        }
+
     async def _kept_text(self, chunk: TextChunk, job: _Job) -> str:
         """Chữ của đoạn được giữ nguyên; danh mục tham khảo có thêm bản dịch tên bài."""
         if not chunk.is_reference:
@@ -404,14 +452,15 @@ class TranslationService:
         def _lost_numbers(candidate: str) -> list[str]:
             return missing_numbers(base_request.text, candidate) if academic else []
 
+        def _untranslated(candidate: str) -> list[str]:
+            return find_untranslated_lines(
+                base_request.text, candidate, allowed_terms=allowed_terms
+            )
+
         def _problems(candidate: str) -> int:
             return int(has_broken_formulas(base_request.text, candidate)) + len(
                 _lost_numbers(candidate)
-            ) + len(
-                find_untranslated_lines(
-                    base_request.text, candidate, allowed_terms=allowed_terms
-                )
-            ) + int(
+            ) + len(_untranslated(candidate)) + int(
                 looks_truncated(
                     base_request.text, candidate, target_lang=base_request.target_lang
                 )
@@ -425,7 +474,9 @@ class TranslationService:
                 replace(
                     base_request,
                     retry_note=build_fidelity_retry_note(
-                        base_request.target_lang, _lost_numbers(cleaned_translation)
+                        base_request.target_lang,
+                        _lost_numbers(cleaned_translation),
+                        _untranslated(cleaned_translation),
                     ),
                     temperature_override=0.3,
                 )
@@ -504,20 +555,14 @@ class TranslationService:
             # Bước 1: chỉnh lại đúng câu bị lỗi (cho model làm theo lời dặn như Qwen/Gemini;
             # bỏ qua với TranslateGemma, model này dịch thẳng cụm từ gốc ở bước 2).
             if not use_tg_mode:
-                retry_req = ProviderRequest(
+                retry_req = replace(
+                    base_request,
                     text=broken_sent,
-                    source_lang=base_request.source_lang,
-                    target_lang=base_request.target_lang,
-                    tone=base_request.tone,
-                    glossary_section=base_request.glossary_section,
                     previous_context=None,
                     retry_note=build_leak_retry_note(
                         leaks, target_lang=base_request.target_lang
                     ),
                     temperature_override=0.4,
-                    preferred_model=base_request.preferred_model,
-                    strict_terms=base_request.strict_terms,
-                    strict_dnt=base_request.strict_dnt,
                     metadata={**base_request.metadata, "cjk_retry": "1"},
                 )
                 try:
@@ -543,18 +588,18 @@ class TranslationService:
 
             # Bước 2: dịch riêng từng cụm ngắn vẫn còn sót.
             for seg in remaining_leaks:
-                phrase_req = ProviderRequest(
+                phrase_req = replace(
+                    base_request,
                     text=seg,
                     source_lang=resolve_segment_language(seg, base_request.source_lang),
-                    target_lang=base_request.target_lang,
-                    tone=base_request.tone,
-                    glossary_section=base_request.glossary_section,
+                    previous_context=None,
+                    strict_terms={},
+                    strict_dnt=[],
                     retry_note=(
                         f'Chỉ dịch đúng cụm từ "{seg}" sang ngôn ngữ đích thật ngắn gọn, tự nhiên. '
                         "Không viết thành câu dài, không giải thích, không còn từ ngôn ngữ nguồn."
                     ),
                     temperature_override=0.2 if use_tg_mode else 0.3,
-                    preferred_model=base_request.preferred_model,
                     metadata={**base_request.metadata, "cjk_retry": "2"},
                 )
                 try:
@@ -612,35 +657,17 @@ class TranslationService:
         # Bước 2: tìm trong bộ nhớ dịch
         cached = None if request.skip_cache else await self.cache.get(job.cache_key)
         if cached is not None:
-            latency_ms = _elapsed_ms(start)
-            self._record_success(job, cached.provider_used, cache_hit=True)
-            log_translation_event(
+            outcome = self._finish(
+                job,
+                start,
                 "translation_completed",
-                **job.log_fields(),
-                provider_used=cached.provider_used,
-                cache_hit=True,
-                latency_ms=latency_ms,
-                input_tokens=0,
-                output_tokens=0,
-                fallback_triggered=False,
-                cjk_leakage_repaired=False,
-                chunk_count=1,
-                format_warnings_count=len(cached.format_warnings or []),
-            )
-            return TranslateResponse(
-                **job.reply_fields(),
-                translated_text=self._finalize_text(cached.translated_text, request),
+                text=cached.translated_text,
                 provider_used=cached.provider_used,
                 model_used=cached.model_used,
                 cache_hit=True,
-                fallback_triggered=False,
-                chunk_count=1,
-                cjk_leakage_repaired=False,
-                format_warnings=list(cached.format_warnings or []),
-                latency_ms=latency_ms,
-                input_tokens=0,
-                output_tokens=0,
+                format_warnings=cached.format_warnings,
             )
+            return TranslateResponse(**job.reply_fields(), **outcome, chunk_count=1)
 
         # Bước 3: chia đoạn và giữ định dạng (đoạn CJK ngắn hơn)
         chunks, leak_lang = self._plan_chunks(
@@ -711,42 +738,23 @@ class TranslationService:
             output_tokens=total_output_tokens,
         )
 
-        latency_ms = _elapsed_ms(start)
-        self._record_success(
+        outcome = self._finish(
             job,
-            last_provider_used,
-            fallback_triggered=fallback_triggered_any,
-            input_tokens=total_input_tokens,
-            output_tokens=total_output_tokens,
-        )
-        log_translation_event(
+            start,
             "translation_completed",
-            **job.log_fields(),
-            provider_used=last_provider_used,
-            cache_hit=False,
-            latency_ms=latency_ms,
-            input_tokens=total_input_tokens,
-            output_tokens=total_output_tokens,
-            fallback_triggered=fallback_triggered_any,
-            fallback_from=fallback_from,
-            cjk_leakage_repaired=cjk_repaired_any,
-            chunk_count=len(chunks),
-            format_warnings_count=len(format_warnings),
-        )
-        return TranslateResponse(
-            **job.reply_fields(),
-            translated_text=self._finalize_text(final_text, request),
+            text=final_text,
             provider_used=last_provider_used,
             model_used=last_model_used,
-            cache_hit=False,
             fallback_triggered=fallback_triggered_any,
-            fallback_from=fallback_from,
-            chunk_count=len(chunks),
-            cjk_leakage_repaired=cjk_repaired_any,
+            cjk_repaired=cjk_repaired_any,
             format_warnings=format_warnings,
-            latency_ms=latency_ms,
             input_tokens=total_input_tokens,
             output_tokens=total_output_tokens,
+            chunk_count=len(chunks),
+            fallback_from=fallback_from,
+        )
+        return TranslateResponse(
+            **job.reply_fields(), **outcome, chunk_count=len(chunks), fallback_from=fallback_from
         )
 
     async def _polish(
@@ -802,8 +810,16 @@ class TranslationService:
         # Đã có trong cache thì trả về ngay
         cached = None if request.skip_cache else await self.cache.get(job.cache_key)
         if cached is not None:
-            latency_ms = _elapsed_ms(start)
-            text = self._finalize_text(cached.translated_text, request)
+            outcome = self._finish(
+                job,
+                start,
+                None,
+                text=cached.translated_text,
+                provider_used=cached.provider_used,
+                model_used=cached.model_used,
+                cache_hit=True,
+                format_warnings=cached.format_warnings,
+            )
             yield _format_sse(
                 "meta",
                 {
@@ -814,25 +830,9 @@ class TranslationService:
                     "chunk_count": 1,
                 },
             )
-            yield _delta(0, text)
+            yield _delta(0, outcome["translated_text"])
             yield _chunk_done(0, cached.provider_used)
-            yield _format_sse(
-                "done",
-                {
-                    "request_id": request_id,
-                    "translated_text": text,
-                    "provider_used": cached.provider_used,
-                    "model_used": cached.model_used,
-                    "cache_hit": True,
-                    "fallback_triggered": False,
-                    "cjk_leakage_repaired": False,
-                    "format_warnings": list(cached.format_warnings or []),
-                    "latency_ms": latency_ms,
-                    "input_tokens": 0,
-                    "output_tokens": 0,
-                },
-            )
-            self._record_success(job, cached.provider_used, cache_hit=True)
+            yield _format_sse("done", {"request_id": request_id, **outcome})
             return
 
         try:
@@ -938,40 +938,18 @@ class TranslationService:
             output_tokens=total_out,
         )
 
-        latency_ms = _elapsed_ms(start)
-        self._record_success(
+        outcome = self._finish(
             job,
-            last_provider_used,
-            fallback_triggered=fallback_triggered_any,
-            input_tokens=total_in,
-            output_tokens=total_out,
-        )
-        log_translation_event(
+            start,
             "translation_stream_completed",
-            **job.log_fields(),
+            text=final_text,
             provider_used=last_provider_used,
-            cache_hit=False,
-            latency_ms=latency_ms,
+            model_used=last_model_used,
+            fallback_triggered=fallback_triggered_any,
+            cjk_repaired=cjk_repaired_any,
+            format_warnings=format_warnings,
             input_tokens=total_in,
             output_tokens=total_out,
-            fallback_triggered=fallback_triggered_any,
-            cjk_leakage_repaired=cjk_repaired_any,
             chunk_count=len(chunks),
-            format_warnings_count=len(format_warnings),
         )
-        yield _format_sse(
-            "done",
-            {
-                "request_id": request_id,
-                "translated_text": self._finalize_text(final_text, request),
-                "provider_used": last_provider_used,
-                "model_used": last_model_used,
-                "cache_hit": False,
-                "fallback_triggered": fallback_triggered_any,
-                "cjk_leakage_repaired": cjk_repaired_any,
-                "format_warnings": format_warnings,
-                "latency_ms": latency_ms,
-                "input_tokens": total_in,
-                "output_tokens": total_out,
-            },
-        )
+        yield _format_sse("done", {"request_id": request_id, **outcome})

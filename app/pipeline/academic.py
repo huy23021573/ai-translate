@@ -23,7 +23,8 @@ ACADEMIC_RULES_VI = """QUY TẮC DỊCH BÀI BÁO KHOA HỌC (ưu tiên hơn cá
 - 出現 (danh từ) = "lần xuất hiện". 見た目 khi nói về LaTeX = "hình thức hiển thị". Khi là tiêu đề mục: 概要 = "Tóm tắt", はじめに = "Mở đầu".
 - 平均 = trung bình; 中央値 = trung vị; 加重平均 = trung bình có trọng số.
 - Tên người: viết Tên + Họ theo email hoặc romaji có trong bài (ví dụ takuto@ -> Takuto Asakura). KHÔNG tự đoán cách đọc chữ Hán: nếu không có romaji, giữ nguyên chữ gốc và viết " [cần kiểm tra]" ngay sau tên.
-- Giữ nguyên: tên riêng tiếng Anh (người, công cụ, dataset, tác vụ), tên bài báo tiếng Anh, URL, mã arXiv và danh mục arXiv (cs.CL, math.AG), mã tài trợ, công thức, mã LaTeX, ký hiệu toán (κ, 𝑥, 𝜃).
+- Giữ nguyên: tên riêng tiếng Anh (người, công cụ, dataset, tác vụ), tên bài báo tiếng Anh được trích dẫn, URL, mã arXiv và danh mục arXiv (cs.CL, math.AG), mã tài trợ, công thức, mã LaTeX, ký hiệu toán (κ, 𝑥, 𝜃).
+- Tiêu đề của chính bài đang dịch (dòng đầu tiên của bài) thì PHẢI dịch, dù viết hoa từng chữ. Ví dụ "Learning to Rank with Neural Networks" -> "Học xếp hạng bằng mạng nơ-ron".
 - Giữ CHÍNH XÁC mọi con số, phần trăm, số bảng, số hình. Trong câu văn viết số kiểu Việt (12.352; 89,5%); trong ô bảng giữ nguyên định dạng gốc.
 - Ký hiệu chú thích 1), 2) là số chú thích, khác với trích dẫn [1], [2]; giữ nguyên cả hai. Nhãn A, B, C trong bảng là tên nhãn, không dịch.
 
@@ -40,6 +41,7 @@ _AFTER_REF_HEADING_RE = re.compile(
 )
 _CJK_RE = re.compile(r"[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF]")
 _VI_RE = re.compile(r"[ăâđêôơưĂÂĐÊÔƠƯ\u1EA0-\u1EF9]")
+_CITATION_RE = re.compile(r"\[\s*\d{1,3}(?:\s*[,–-]\s*\d{1,3})*\s*\]")
 _NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)*")
 # Đơn vị làm thay đổi chính con số khi viết bằng tiếng Việt (3万 -> 30.000)
 _SCALE_AFTER_RE = re.compile(r"\s*(?:[万萬億亿兆千百만억조천백]|million|billion|thousand)", re.I)
@@ -142,7 +144,29 @@ def missing_numbers(source: str, translated: str) -> list[str]:
             continue
         if _digits(value) not in present and value not in missing:
             missing.append(value)
+    # Số trích dẫn thường chỉ có một chữ số, nên phải so riêng phần trong ngoặc vuông
+    cited = {n for group in _CITATION_RE.findall(out) for n in re.findall(r"\d+", group)}
+    for group in _CITATION_RE.findall(src):
+        if not set(re.findall(r"\d+", group)) <= cited and group not in missing:
+            missing.append(group)
     return missing
+
+
+def restore_citations(source: str, translated: str) -> str:
+    """Vá trích dẫn mà model viết dở: `[3, Nhiệm vụ…` trở lại thành `[3, 4]. Nhiệm vụ…`."""
+    src = unicodedata.normalize("NFKC", source)
+    for match in _CITATION_RE.finditer(src):
+        numbers = re.findall(r"\d+", match.group(0))
+        if len(numbers) < 2 or match.group(0) in translated:
+            continue
+        for kept in range(len(numbers) - 1, 0, -1):
+            start = r"\s*[,–-]\s*".join(numbers[:kept])
+            broken = re.compile(rf"\[\s*{start}\s*[,–-]\s*(?![\d\s,–-])")
+            if broken.search(translated):
+                stop = ". " if src[match.end() : match.end() + 1] in {".", "。"} else " "
+                translated = broken.sub(lambda _: match.group(0) + stop, translated, count=1).rstrip()  # noqa: B023
+                break
+    return translated
 
 
 def vietnamese_number_style(block: str) -> str:

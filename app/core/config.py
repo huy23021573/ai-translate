@@ -104,14 +104,9 @@ class PublicLLMSettings(BaseModel):
 
 class Settings(BaseModel):
     app_name: str = "ai-translate"
-    app_env: str = "development"
-    app_host: str = "0.0.0.0"
-    app_port: int = 8000
     log_level: str = "INFO"
 
-    default_target_lang: str = "vi"
     default_tone: str = "Tự nhiên, mạch lạc, chuẩn tiếng Việt hiện đại"
-    default_mode: Literal["public", "internal"] = "public"
     glossary_path: str = "config/default_glossary.yaml"
     http_timeout_seconds: float = Field(default=90.0, gt=0.0)
     max_upload_mb: int = Field(default=25, ge=1, le=200)
@@ -129,15 +124,10 @@ class Settings(BaseModel):
     def from_env(cls) -> Settings:
         return cls(
             app_name=_get_str("APP_NAME", "ai-translate"),
-            app_env=_get_str("APP_ENV", "development"),
-            app_host=_get_str("APP_HOST", "0.0.0.0"),
-            app_port=_get_int("APP_PORT", 8000),
             log_level=_get_str("LOG_LEVEL", "INFO"),
-            default_target_lang=_get_str("DEFAULT_TARGET_LANG", "vi"),
             default_tone=_get_str(
                 "DEFAULT_TONE", "Tự nhiên, mạch lạc, chuẩn tiếng Việt hiện đại"
             ),
-            default_mode=_get_str("DEFAULT_MODE", "public"),  # type: ignore[arg-type]
             glossary_path=_get_str("GLOSSARY_PATH", "config/default_glossary.yaml"),
             http_timeout_seconds=_get_float("HTTP_TIMEOUT_SECONDS", 90.0),
             max_upload_mb=_get_int("MAX_UPLOAD_MB", 25),

@@ -22,9 +22,7 @@ import httpx
 from app.core.config import InternalLLMSettings
 from app.pipeline.glossary import protect_terms_for_mt, restore_protected_terms
 from app.prompts.translation_prompt import (
-    build_system_prompt,
     build_translategemma_prompt,
-    build_user_prompt,
     is_translategemma_model,
 )
 from app.providers.base import (
@@ -33,6 +31,7 @@ from app.providers.base import (
     ProviderResult,
     StreamDelta,
     TranslationProvider,
+    mock_tokens,
     stream_mock_text,
 )
 from app.providers.openai_compat import openai_compat_complete, openai_compat_stream
@@ -129,16 +128,7 @@ class InternalLLMProvider(TranslationProvider):
             )
             return None, user_prompt, token_map
 
-        system_prompt = build_system_prompt(
-            source_lang=request.source_lang,
-            target_lang=request.target_lang,
-            tone=request.tone,
-            glossary_section=request.glossary_section,
-            previous_context=request.previous_context,
-            retry_note=request.retry_note,
-        )
-        user_prompt = build_user_prompt(request.text, target_lang=request.target_lang)
-        return system_prompt, user_prompt, {}
+        return *self._instruction_prompts(request), {}
 
     @staticmethod
     def _mock_text(request: ProviderRequest, token_map: dict[str, str]) -> str:
@@ -173,31 +163,14 @@ class InternalLLMProvider(TranslationProvider):
         )
 
         if self.backend == "mock":
-            raw_mock = self._mock_text(request, token_map)
-            return ProviderResult(
-                translated_text=raw_mock,
-                provider_name=self.name,
-                model_name=f"mock-{active_model}",
-                input_tokens=max(1, (len(system_prompt or "") + len(user_prompt)) // 4),
-                output_tokens=max(1, len(raw_mock) // 4),
+            return self._mock_result(
+                self._mock_text(request, token_map), active_model, system_prompt, user_prompt
             )
 
-        res = await openai_compat_complete(
-            client=self.client,
-            provider_name=self.name,
-            base_url=self.settings.base_url,
-            api_key=self.settings.api_key,
-            model=active_model,
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            temperature=(
-                request.temperature_override
-                if request.temperature_override is not None
-                else self.settings.temperature
-            ),
-            max_tokens=self.settings.max_tokens,
-            extra_body=self._extra_body_for_model(active_model),
-        )
+        args = self._call_args(active_model, system_prompt, user_prompt)
+        if request.temperature_override is not None:
+            args["temperature"] = request.temperature_override
+        res = await openai_compat_complete(**args, extra_body=self._extra_body_for_model(active_model))
         if token_map:
             res.translated_text = restore_protected_terms(res.translated_text, token_map)
         return res
@@ -222,22 +195,14 @@ class InternalLLMProvider(TranslationProvider):
 
         if self.backend == "mock":
             full = self._mock_text(request, token_map)
-            input_tokens = max(1, (len(system_prompt or "") + len(user_prompt)) // 4)
+            input_tokens = mock_tokens(system_prompt, user_prompt)
             async for delta in stream_mock_text(full, input_tokens=input_tokens):
                 yield delta
             return
 
         restorer = _ProtectedTokenStreamRestorer(token_map) if token_map else None
         async for delta in openai_compat_stream(
-            client=self.client,
-            provider_name=self.name,
-            base_url=self.settings.base_url,
-            api_key=self.settings.api_key,
-            model=active_model,
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            temperature=self.settings.temperature,
-            max_tokens=self.settings.max_tokens,
+            **self._call_args(active_model, system_prompt, user_prompt),
             extra_body=self._extra_body_for_model(active_model),
             strip_think_tags=(not is_tg) and self.settings.disable_thinking,
         ):

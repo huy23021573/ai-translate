@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Iterable
 
 from app.pipeline.chunker import extract_protected_fragments
@@ -72,7 +73,61 @@ def clean_translation_output(translated: str, *, source_text: str) -> str:
         if cleaned == before:
             break
 
-    return cleaned
+    return _match_weekdays(source_text, _match_punctuation(source_text, cleaned))
+
+
+def _match_punctuation(source: str, translated: str) -> str:
+    """Bỏ dấu "..." model tự thêm ở cuối và khoảng trắng đặt sai bên trong dấu ngoặc."""
+    if not re.search(r"(?:\.{2,}|…|⋯)\W*(?:</r\d+>\W*)*$", source):
+        translated = re.sub(r"(?<=[^\W_])\s*(?:\.{3,}|…)((?:</r\d+>)*)$", r"\1", translated)
+    if not re.search(r"[(（]\s", source):
+        translated = re.sub(r"(?<=\w)\([ \t]+(?=\w)", " (", translated)
+        translated = re.sub(r"\([ \t]+(?=\w)", "(", translated)
+    return translated
+
+
+# Thứ hai đến chủ nhật trong các ngôn ngữ nguồn thường gặp
+_WEEKDAYS = tuple(
+    re.compile(rf"\b(?:{words})\b|{ja}曜|{ko}요일|(?:星期|礼拜|禮拜|[周週]){zh}(?!\w)", re.IGNORECASE)
+    for words, ja, ko, zh in (
+        (r"monday|montag|lundi|lunes|lunedì|segunda-feira|понедельник\w*", "月", "월", "一"),
+        (r"tuesday|dienstag|mardi|martes|martedì|terça-feira|вторник\w*", "火", "화", "二"),
+        (r"wednesday|mittwoch|mercredi|miércoles|mercoledì|quarta-feira", "水", "수", "三"),
+        (r"thursday|donnerstag|jeudi|jueves|giovedì|quinta-feira|четверг\w*", "木", "목", "四"),
+        (r"friday|freitag|vendredi|viernes|venerdì|sexta-feira|пятниц\w*", "金", "금", "五"),
+        (r"saturday|samstag|sonnabend|samedi|sábado|sabato|суббот\w*", "土", "토", "六"),
+        (r"sunday|sonntag|dimanche|domingo|domenica|воскресень\w*", "日", "일", "[日天]"),
+    )
+)
+_WEEKDAYS_VI = ("Hai", "Ba", "Tư", "Năm", "Sáu", "Bảy")
+# "thứ ba" còn nghĩa là "hạng ba", nên chỉ tính khi viết hoa hoặc đứng ngay trước ngày tháng
+_WEEKDAY_VI_RE = re.compile(
+    r"\b[Tt]hứ (?:(?=Hai|Ba|Tư|Năm|Sáu|Bảy)|(?=\w+,? (?:ngày )?\d))"
+    r"(?P<day>[Hh]ai|[Bb]a|[Tt]ư|[Nn]ăm|[Ss]áu|[Bb]ảy)\b|\b[Cc]hủ [Nn]hật\b"
+)
+
+
+def _match_weekdays(source: str, translated: str) -> str:
+    """Sửa thứ trong tuần bị dịch nhầm khi chỉ có đúng một thứ lệch so với bản gốc."""
+    wanted = Counter(i for i, name in enumerate(_WEEKDAYS) for _ in name.finditer(source))
+    if not wanted:
+        return translated
+    found = [
+        (_WEEKDAYS_VI.index(m["day"].capitalize()) if m["day"] else 6, m)
+        for m in _WEEKDAY_VI_RE.finditer(translated)
+    ]
+    have = Counter(day for day, _ in found)
+    missing, extra = wanted - have, have - wanted
+    if len(found) != wanted.total() or missing.total() != 1:
+        return translated
+    right, wrong = next(iter(missing)), next(iter(extra))
+    if have[wrong] != 1:
+        return translated
+    match = next(m for day, m in found if day == wrong)
+    name = "chủ nhật" if right == 6 else f"thứ {_WEEKDAYS_VI[right]}"
+    if match.group()[0].isupper():
+        name = name[0].upper() + name[1:]
+    return translated[: match.start()] + name + translated[match.end() :]
 
 
 def _scrub_protected_and_allowed(text: str, allowed_terms: Iterable[str]) -> str:
@@ -163,6 +218,14 @@ def build_leak_retry_note(leaked_segments: list[str], *, target_lang: str = "vi"
     )
 
 
+# Các từ hiếm khi có trong tên riêng, nên tiêu đề viết hoa từng chữ mà chứa chúng là câu cần dịch
+_TITLE_SENTENCE_RE = re.compile(
+    r"\b(?:is|are|be|can|do|does|you|your|we|our|it|how|what|why|when|with|without|from|using|via|"
+    r"towards?|need|to)\b",
+    re.IGNORECASE,
+)
+
+
 def find_untranslated_lines(
     source_text: str, translated_text: str, *, allowed_terms: Iterable[str] = ()
 ) -> list[str]:
@@ -177,7 +240,8 @@ def find_untranslated_lines(
             continue
         scrubbed = _scrub_protected_and_allowed(line, terms)
         # Từ viết thường giúp phân biệt câu văn với tên riêng, tựa đề và danh sách sản phẩm.
-        if len(re.findall(r"\b[^\W\d_A-Z][^\W\d_]+\b", scrubbed)) >= 4:
+        is_title = len(scrubbed.split()) >= 4 and _TITLE_SENTENCE_RE.search(scrubbed)
+        if is_title or len(re.findall(r"\b[^\W\d_A-Z][^\W\d_]+\b", scrubbed)) >= 4:
             unchanged.append(line)
     return unchanged
 
@@ -201,16 +265,25 @@ def has_broken_formulas(source_text: str, translated_text: str) -> bool:
     return bool(_LATEX_RE.search(translated_text)) and not _LATEX_RE.search(source_text)
 
 
-def build_fidelity_retry_note(target_lang: str, lost_numbers: Iterable[str] = ()) -> str:
+def build_fidelity_retry_note(
+    target_lang: str, lost_numbers: Iterable[str] = (), untranslated: Iterable[str] = ()
+) -> str:
     from app.prompts.translation_prompt import LANG_LABELS
 
     label = LANG_LABELS.get(target_lang, target_lang)
     numbers = ", ".join(lost_numbers)
     number_note = f" Các con số sau phải xuất hiện chính xác: {numbers}." if numbers else ""
+    lines = "; ".join(f'"{line[:200]}"' for line in untranslated)
+    line_note = (
+        f" Các dòng sau bị để nguyên, PHẢI dịch nghĩa sang {label}, kể cả khi đó là tiêu đề nổi tiếng: {lines}."
+        if lines
+        else ""
+    )
     return (
         "Bản dịch trước bị thiếu nội dung hoặc còn câu chưa dịch. "
         f"Hãy dịch lại ĐẦY ĐỦ từng câu, từng dòng sang {label}, không lược bỏ, không tóm tắt."
         + number_note
+        + line_note
     )
 
 

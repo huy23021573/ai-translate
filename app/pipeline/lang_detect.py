@@ -178,10 +178,3 @@ def resolve_source_language(
         return actual, actual, False
     effective = resolve_segment_language(text, source_lang)  # type: ignore[arg-type]
     return effective, effective, effective != source_lang
-
-
-def detect_language(text: str, source_lang: str = "auto") -> DetectedLang:
-    """Trả về ngôn ngữ nguồn sẽ dùng, theo mã người dùng chọn nếu khác 'auto'."""
-    if source_lang != "auto" and source_lang in _SUPPORTED_LANGS:
-        return source_lang  # type: ignore[return-value]
-    return detect_actual_language(text)
