@@ -4,6 +4,7 @@ import asyncio
 
 import pymupdf
 
+from app.documents.page_reflow import TextBox, plan_page
 from app.documents.pdf_translator import translate_pdf_bytes
 
 
@@ -163,3 +164,18 @@ def test_watermark_does_not_bring_the_old_text_back() -> None:
     page = pymupdf.open(stream=out)[0]
     assert "Original" not in page.get_text()
     assert sorted(c for c in page.get_text() if c.isdigit()) == ["0", "2", "2", "2"]
+
+
+def test_blank_space_of_a_scan_does_not_include_unread_ink() -> None:
+    drawn = pymupdf.open().new_page(width=400, height=500)
+    drawn.insert_text((40, 60), "A line that OCR can read", fontsize=10)
+    # Dấu chìm nhạt mà OCR bỏ qua, và khung viền cả trang
+    drawn.draw_rect((100, 200, 300, 330), color=None, fill=(0.85, 0.85, 0.85))
+    drawn.draw_rect((10, 10, 390, 490))
+    page = pymupdf.open().new_page(width=400, height=500)
+    page.insert_image(page.rect, stream=drawn.get_pixmap(dpi=150).tobytes("png"))
+
+    box = pymupdf.Rect(40, 48, 200, 64)
+    plan = plan_page(page, [TextBox(box, 40.0)], [], [])
+    assert plan.inserts and plan.removals
+    assert all(at >= 330 or at + amount <= 200 for at, amount in plan.removals)

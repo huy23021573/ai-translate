@@ -19,6 +19,17 @@ from app.documents.inline_tags import BOLD_TAG_BASE
 
 _RUN_TAG_TOKEN_RE = re.compile(r"<r(\d+)>([\s\S]*?)</r\1>")
 _ANY_RUN_TAG_RE = re.compile(r"</?r\d+>")
+# Chỉ số trên/dưới không cần dịch: số, dấu, hoặc một chữ cái (`10⁶`, `CO₂`, `xₙ`)
+_SCRIPT_RE = re.compile(r"\s*(?:[\d+\-−–=(),.*†‡§′]+|[A-Za-zΑ-Ωα-ω])\s*")
+# Phần đứng liền trước chỉ số và đi cùng nó: đơn vị, ký hiệu hóa học, biến, số
+_SCRIPT_BASE_RE = re.compile(r"(?:(?<![A-Za-z])(?:[kcdmµ]?m|ft|[A-Za-zΑ-Ωα-ω]|[A-Z]{2})|\d+)$")
+_ORDINAL_RE = re.compile(r"\s*(?:st|nd|rd|th)\s*", re.IGNORECASE)
+# Đơn vị có số mũ mà model đã viết hẳn thành chữ (`mét vuông`)
+_UNIT_RE = re.compile(r"(?:[kcdmµ]?m|ft)([23²³])")
+_UNIT_WORDS = {
+    "2": re.compile(r"vuông|square|平方|平米|제곱", re.IGNORECASE),
+    "3": re.compile(r"khối|cubic|立方|立米|세제곱", re.IGNORECASE),
+}
 # Thẻ con của `<w:r>` là chữ thường, `run.text` đọc và ghi được
 _TEXT_TAGS = {"t", "noBreakHyphen", "softHyphen", "cr"}
 # Thẻ bao không có ý nghĩa với người đọc: lấy phần bên trong ra
@@ -246,14 +257,35 @@ def _read_parts(parent: Any, paragraph: Any) -> list[_Part]:
         run = _run_of(run_el, paragraph)
         if not run.text:
             return
+        if (run.font.superscript or run.font.subscript) and _SCRIPT_RE.fullmatch(run.text):
+            _add_anchor([*_take_base(link), run_el], link)
+            return
         signature = _run_style_signature(run)
         last = current.groups[-1] if current.groups else None
+        if last is not None and last.link is link and run.font.superscript and _ORDINAL_RE.fullmatch(run.text):
+            last.text += run.text  # `1st`: đuôi thứ tự được dịch cùng với số, không còn là số mũ
+            return
         if last is not None and last.link is link and last.signature in ((), signature):
             last.text += run.text
             if last.signature == ():
                 last.signature, last.bold, last.style = signature, is_bold(run), _style_of(run_el)
         else:
             current.groups.append(_Group(run.text, is_bold(run), _style_of(run_el), signature, link))
+
+    def _take_base(link: Any | None) -> list[Any]:
+        """Lấy `m` của `m²` ra khỏi câu, để model không dịch riêng nó rồi bỏ rơi số mũ."""
+        last = current.groups[-1] if current.groups else None
+        base = _SCRIPT_BASE_RE.search(last.text) if last is not None and last.link is link else None
+        if base is None:
+            return []
+        element = paragraph._p.makeelement(paragraph._p.tag.rsplit("}", 1)[0] + "}r", {})
+        if last.style is not None:
+            element.append(copy.deepcopy(last.style))
+        _run_of(element, paragraph).text = base.group()
+        last.text = last.text[: base.start()]
+        if not last.text:
+            current.groups.pop()
+        return [element]
 
     def _add_anchor(elements: list[Any], link: Any | None) -> None:
         current.anchors.append(elements)
@@ -370,6 +402,18 @@ def _pieces_of(part: _Part, translated: str) -> list[tuple[int, str]]:
     return [(index, text) for index, text in cleaned if text]
 
 
+def _anchor_text(elements: list[Any]) -> str:
+    return "".join(el.text or "" for item in elements for el in item.iter() if _local(el) == "t")
+
+
+def _written_out(elements: list[Any], translated: str) -> bool:
+    """Model đã viết đơn vị thành chữ; đặt thêm `m²` ở cuối câu thì thành thừa."""
+    unit = _UNIT_RE.fullmatch(_anchor_text(elements).strip())
+    return unit is not None and bool(
+        _UNIT_WORDS[unit.group(1).translate(str.maketrans("²³", "23"))].search(translated)
+    )
+
+
 def _with_every_anchor(part: _Part, translated: str) -> str:
     """Model làm rơi mã nào thì đặt lại mã đó: đầu câu nếu vốn ở đầu, còn lại ở cuối."""
     seen: set[int] = set()
@@ -385,7 +429,7 @@ def _with_every_anchor(part: _Part, translated: str) -> str:
     source = _ANY_RUN_TAG_RE.sub("", part.text).lstrip()
     before = after = ""
     for number in range(1, len(part.anchors) + 1):
-        if number in seen:
+        if number in seen or _written_out(part.anchors[number - 1], translated):
             continue
         token = f"{{{{m{number}}}}}"
         if number == 1 and source.startswith(token):

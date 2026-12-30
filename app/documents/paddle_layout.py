@@ -330,11 +330,27 @@ def _sample_region_colors(
     return bg_rgb, f"#{ir:02x}{ig:02x}{ib:02x}"
 
 
+def _is_slanted_box(points: Any) -> bool:
+    """Chữ chéo như dấu chìm. Trang scan đặt lệch chỉ nghiêng vài độ."""
+    dx = float(points[1][0]) - float(points[0][0])
+    dy = float(points[1][1]) - float(points[0][1])
+    return min(abs(dx), abs(dy)) > 0.2 * max(abs(dx), abs(dy), 1.0)
+
+
+def _without_slanted(lines: list[tuple[Any, str, float, bool]]) -> list[tuple[Any, str, float]]:
+    """Bỏ chữ chéo để nó được giữ nguyên trong ảnh; khung đứng của nó che lên cả nội dung khác.
+
+    Cả trang đều chéo thì đó là trang scan bị xoay, vẫn phải đọc.
+    """
+    upright = [line[:3] for line in lines if not line[3]]
+    return upright or [line[:3] for line in lines]
+
+
 def _parse_ocr_lines(raw_ocr: Any) -> list[tuple[tuple[float, float, float, float], str, float]]:
     """Đưa kết quả OCR của PaddleOCR 3.x và 2.x về dạng `((xmin, ymin, xmax, ymax), text, score)`."""
-    lines: list[tuple[tuple[float, float, float, float], str, float]] = []
+    lines: list[tuple[tuple[float, float, float, float], str, float, bool]] = []
     if not raw_ocr:
-        return lines
+        return []
 
     # Dạng `predict()` của PaddleOCR 3.x: danh sách dict có `rec_texts`, `rec_scores`, `rec_boxes`/`dt_polys`
     first = raw_ocr[0] if isinstance(raw_ocr, list) and raw_ocr else None
@@ -362,8 +378,11 @@ def _parse_ocr_lines(raw_ocr: Any) -> list[tuple[tuple[float, float, float, floa
                     bbox = (min(xs), min(ys), max(xs), max(ys))
                 else:
                     continue
-                lines.append((bbox, s_txt, sc))
-        return lines
+                # `dt_polys` có thể nhiều hơn số dòng đọc được nên không dùng để đo góc
+                corners = data.get("rec_polys")
+                slanted = corners is not None and i < len(corners) and _is_slanted_box(corners[i])
+                lines.append((bbox, s_txt, sc, slanted))
+        return _without_slanted(lines)
 
     # Dạng `ocr()` của PaddleOCR 2.x: `[[ [ [[x1,y1],...], (text, score) ], ... ]]`
     page_items = raw_ocr[0] if (isinstance(raw_ocr, list) and raw_ocr and isinstance(raw_ocr[0], list)) else raw_ocr
@@ -379,5 +398,5 @@ def _parse_ocr_lines(raw_ocr: Any) -> list[tuple[tuple[float, float, float, floa
             continue
         xs = [float(p[0]) for p in pts]
         ys = [float(p[1]) for p in pts]
-        lines.append(((min(xs), min(ys), max(xs), max(ys)), s_txt, sc))
-    return lines
+        lines.append(((min(xs), min(ys), max(xs), max(ys)), s_txt, sc, _is_slanted_box(pts)))
+    return _without_slanted(lines)

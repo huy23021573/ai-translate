@@ -45,6 +45,11 @@ from app.documents.pdf_fonts import (
     _css_font_family,
     _font_face_css,
 )
+from app.documents.pdf_links import (
+    attach_links,
+    detach_links,
+    place_links,
+)
 from app.documents.pdf_slots import (
     _PdfTextSlot,
 )
@@ -255,6 +260,8 @@ def _draw_translated_page(
     # Chữ được đặt trên một tờ riêng, rút gọn font xong mới ghép vào trang,
     # nếu không thì mỗi khung chữ sẽ nhúng nguyên một bộ font.
     stroke_width = outline_width(page)
+    # Xóa chữ sẽ xóa luôn liên kết nằm trên chữ đó
+    links = detach_links(page, [slot.redact_rect for slot, _, _ in page_items])
     has_digital_redactions = False
     for slot, _, _ in page_items:
         if slot.bg_fill_rgb is None:
@@ -323,6 +330,7 @@ def _draw_translated_page(
             for box in find_erased_letters(original, page, replaced):
                 page.show_pdf_page(box, original.parent, original.number, clip=box)
             restore_watermark(original, page)
+    attach_links(page, links)
     can_grow = page.rotation == 0
     pictures = read_pictures(page, [slot.redact_rect for slot, _, _ in page_items]) if can_grow else []
     measured = all_items[0][0]
@@ -419,6 +427,9 @@ def _draw_translated_page(
             box, markup, css=css, archive=archive, scale_low=1 if height is not None else 0
         )
     if sheet_doc is not None:
+        place_links(page, links, sheet, {
+            tuple(slot.redact_rect): slot.insert_rect + (0, 0, 0, 1.0) for slot, *_ in drawn
+        })
         sheet_doc.subset_fonts()
         _compact_character_maps(sheet_doc)
         with pymupdf.open(

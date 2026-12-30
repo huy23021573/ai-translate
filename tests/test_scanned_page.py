@@ -7,7 +7,7 @@ import pytest
 
 from app.core.config import PaddleLayoutSettings
 from app.documents import scanned_page
-from app.documents.paddle_layout import render_page_rgb_array
+from app.documents.paddle_layout import _parse_ocr_lines, render_page_rgb_array
 from app.documents.pdf_slots import _slots_from_scan
 
 BODY = [
@@ -64,3 +64,28 @@ def test_slots_cover_the_scanned_letters(scan):
     for line in result.lines:
         middle = ((line.rect.x0 + line.rect.x1) / 2, (line.rect.y0 + line.rect.y1) / 2)
         assert any(area.contains(middle) for slot in slots for area, _ in slot.cover)
+
+
+def _ocr_result(*items):
+    return [{
+        "rec_texts": [text for text, _ in items],
+        "rec_scores": [0.99] * len(items),
+        "rec_polys": [points for _, points in items],
+        "rec_boxes": [
+            [min(p[0] for p in points), min(p[1] for p in points), max(p[0] for p in points), max(p[1] for p in points)]
+            for _, points in items
+        ],
+    }]
+
+
+WATERMARK = ("DRAFT", [[324, 1694], [798, 1354], [898, 1495], [424, 1835]])
+
+
+def test_slanted_watermark_is_left_in_the_picture() -> None:
+    # Dòng bình thường của trang scan đặt hơi lệch
+    line = ("Order form", [[133, 800], [302, 806], [301, 844], [132, 838]])
+    assert [text for _, text, _ in _parse_ocr_lines(_ocr_result(line, WATERMARK))] == ["Order form"]
+
+
+def test_page_scanned_at_an_angle_is_still_read() -> None:
+    assert [text for _, text, _ in _parse_ocr_lines(_ocr_result(WATERMARK))] == ["DRAFT"]

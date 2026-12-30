@@ -272,7 +272,8 @@ def plan_page(
     if not plan.inserts:
         return plan
     plan.inserts.sort()
-    _use_blank_space(plan, frame, [b.rect for b in boxes] + solids, edges)
+    filled = [pymupdf.Rect(0, y0, frame.width, y1) for y0, y1 in _inked_rows(page)]
+    _use_blank_space(plan, frame, [b.rect for b in boxes] + solids + filled, edges)
 
     crossing = [s for s in solids if any(s.y0 < at < s.y1 for at, _ in plan.inserts)]
     for box in crossing:
@@ -312,6 +313,27 @@ def plan_without_overlap(
             break
         plan = plan_page(page, boxes, fixed, pictures, drawings)
     return plan
+
+
+def _inked_rows(page: Any) -> list[tuple[float, float]]:
+    """Các khoảng `(trên, dưới)` có mực trên trang scan, kể cả dấu chìm và chữ dọc mà OCR bỏ qua."""
+    import numpy as np
+    import pymupdf
+
+    frame = page.rect
+    if not any(
+        (pymupdf.Rect(info["bbox"]) & frame).get_area() > frame.get_area() * 0.8
+        for info in page.get_image_info()
+    ):
+        return []
+    pix = page.get_pixmap(dpi=72, colorspace=pymupdf.csGRAY, alpha=False)
+    gray = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.stride)[:, : pix.width]
+    ink = np.abs(gray.astype(int) - int(np.median(gray))) > 20
+    # Khung viền và bóng mép giấy chạy dọc cả trang thì cắt ngang qua vẫn liền
+    ink = ink[:, ink.mean(axis=0) < 0.6]
+    busy = np.concatenate([[False], ink.sum(axis=1) >= 2, [False]])
+    turns = np.flatnonzero(busy[1:] != busy[:-1]) * (frame.height / pix.height)
+    return [(float(y0), float(y1)) for y0, y1 in zip(turns[::2], turns[1::2])]
 
 
 def _use_blank_space(

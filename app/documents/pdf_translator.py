@@ -45,6 +45,7 @@ from app.documents.docx_translator import (
 )
 from app.documents.inline_math import (
     InlineMath,
+    keep_end_mark,
     reattach,
     restore,
     same_tokens,
@@ -81,6 +82,10 @@ from app.documents.pdf_slots import (
     _note_pictures,
     _PdfTextSlot,
     _slots_from_scan,
+)
+from app.documents.pdf_upright import (
+    make_upright,
+    turn_norm_rect,
 )
 from app.documents.scanned_page import (
     SCAN_DPI,
@@ -354,21 +359,31 @@ def _page_meta(
     first_index: int,
     items: list[tuple[_PdfTextSlot, str, list[InlineMath]]],
     original_frame: Any | None = None,
+    turn: int = 0,
 ) -> PdfPageMeta:
-    """`original_frame` là khung trang gốc, vì trang dịch có thể đã dài ra."""
+    """`original_frame` là khung trang gốc, vì trang dịch có thể đã dài ra.
+
+    `turn` là góc sẽ đặt lại cho trang: vị trí được tính theo trang lúc người dùng xem.
+    """
     frame = page.rect
     original_frame = original_frame or frame
+    width, height = float(frame.width), float(frame.height)
+    original_height = float(original_frame.height)
+    if turn in (90, 270):
+        # Trang nằm ngang dài ra theo bề rộng; giao diện chỉ cần đúng tỉ lệ của trang gốc
+        original_height = height / original_height * width
+        width, height = height, width
     return PdfPageMeta(
         page_number=page_index + 1,
-        width=round(float(frame.width), 2),
-        height=round(float(frame.height), 2),
-        original_height=round(float(original_frame.height), 2),
+        width=round(width, 2),
+        height=round(height, 2),
+        original_height=round(original_height, 2),
         boxes=[
             PdfSlotBox(
                 index=index,
                 page_number=page_index + 1,
-                orig_norm_rect=_norm_rect(slot.redact_rect, original_frame),
-                trans_norm_rect=_norm_rect(slot.insert_rect, frame),
+                orig_norm_rect=turn_norm_rect(_norm_rect(slot.redact_rect, original_frame), turn),
+                trans_norm_rect=turn_norm_rect(_norm_rect(slot.insert_rect, frame), turn),
                 source_text=restore(slot.text.strip(), slot.math, markup=False),
                 translated_text=restore(strip_tags(text).strip(), math, markup=False),
             )
@@ -433,6 +448,9 @@ async def translate_pdf_bytes(
     try:
         if on_layout is not None:
             on_layout([_page_meta(page, i, 1, []) for i, page in enumerate(doc)])
+        turns = [make_upright(doc, i) for i in range(page_total)]
+        for i in range(page_total):
+            make_upright(source, i)
         layer = await _read_text_layer(source)
         analyses = [asyncio.create_task(_analyse(i)) for i in range(page_total)]
         paragraphs, lines = layer.paragraphs, layer.lines
@@ -517,6 +535,8 @@ async def translate_pdf_bytes(
                         )
                         for i, piece in zip(groups[g], _pieces(groups[g], text))
                         if strip_tags(piece).strip() != all_slots[i].text.strip()
+                        # Khối xem trước là chữ ngang, không đặt được lên trang còn nằm ngang
+                        and not turns[all_slots[i].page_index]
                     ]
                     if blocks:
                         on_blocks(blocks)
@@ -543,7 +563,9 @@ async def translate_pdf_bytes(
                         ),
                     )
                     for g, text in zip(broken, retried):
-                        translated_groups[g] = reattach(text, group_math[g])
+                        translated_groups[g] = keep_end_mark(
+                            source_segments[g], reattach(text, group_math[g]), group_math[g]
+                        )
                 if part is not None:
                     done_before += part.unique_segments
                     stats = merge_stats(stats, part)
@@ -562,7 +584,10 @@ async def translate_pdf_bytes(
                 archive=archive,
                 original=source[p_idx],
             )
-            meta = _page_meta(doc[p_idx], p_idx, start + 1, items, source[p_idx].rect)
+            turn = turns[p_idx]
+            meta = _page_meta(doc[p_idx], p_idx, start + 1, items, source[p_idx].rect, turn)
+            if turn:
+                doc[p_idx].set_rotation(turn)
             page_metas.append(meta)
             if on_page is not None:
                 on_page(meta, _single_page_pdf(doc, p_idx))

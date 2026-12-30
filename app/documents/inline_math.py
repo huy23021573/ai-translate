@@ -26,6 +26,7 @@ _MATH_FONT_RE = re.compile(
 # Chữ số và dấu viết bằng font thường vẫn thuộc về công thức mà chúng chạm vào
 _MATH_FILLER_RE = re.compile(r"^[\d\s()\[\]{}=+\-−±×·.,;:/|<>≤≥ˆ˜¯^~*'′]+$")
 _NOTE_MARK_RE = re.compile(r"^[\d,*†‡§()（）\[\]]+$")
+_VARIABLE_RE = re.compile(r"^[A-Za-zΑ-Ωα-ω]$")
 _ACCENTS = {"ˆ": "\u0302", "˜": "\u0303", "¯": "\u0304", "˙": "\u0307"}
 
 
@@ -65,6 +66,12 @@ def _baseline(span: dict[str, Any]) -> float:
     return float(origin[1]) if origin else float(span["bbox"][3])
 
 
+def _is_script(span: dict[str, Any], size: float, baseline: float) -> bool:
+    """Chỉ số trên/dưới: nhỏ hẳn, hoặc chỉ hơi nhỏ nhưng nằm lệch khỏi chân dòng (`<sup>` của trang web)."""
+    own = float(span.get("size") or size)
+    return own < size * 0.82 or (own < size * 0.9 and abs(_baseline(span) - baseline) > size * 0.1)
+
+
 def _build(pieces: list[tuple[str, dict[str, Any]]], size: float, baseline: float) -> InlineMath:
     """Đổi các span thành HTML, dựa vào cỡ chữ và độ cao để tìm chỉ số trên/dưới."""
     levels: list[tuple[str, bool, str]] = []
@@ -75,9 +82,9 @@ def _build(pieces: list[tuple[str, dict[str, Any]]], size: float, baseline: floa
         elif "MSBM" in font:
             text = text.translate(_MSBM_GLYPHS)
         level = ""
-        if float(span.get("size") or size) < size * 0.82:
+        if _is_script(span, size, baseline):
             level = "sub" if _baseline(span) > baseline + size * 0.03 else "sup"
-        italic = bool(re.search(r"MI\d*$|MI7|Italic", str(span.get("font") or ""))) or any(
+        italic = bool(re.search(r"MI\d*$|MI7|Italic|Oblique", str(span.get("font") or ""))) or any(
             0x1D434 <= ord(ch) <= 0x1D7FF for ch in text
         )
         if levels and levels[-1][:2] == (level, italic):
@@ -141,7 +148,7 @@ def tokenize_spans(
     size, baseline = float(main.get("size") or 10.0), _baseline(main)
 
     def _small(span: dict[str, Any]) -> bool:
-        return float(span.get("size") or size) < size * 0.82
+        return _is_script(span, size, baseline)
 
     kinds: list[str] = []
     for text, span in pieces:
@@ -167,6 +174,14 @@ def tokenize_spans(
             kinds[i] = "math"
             if symbol.isalpha():
                 kinds[i - 1] = "math"
+        elif kinds[i] == "math" and _small(span) and _VARIABLE_RE.match(symbol):
+            kinds[i - 1] = "math"  # Biến viết bằng font chữ nghiêng thường, như `b` trong `b²`
+        elif (
+            kinds[i - 1] == "math"
+            and _VARIABLE_RE.match(text)
+            and re.search(r"Italic|Oblique", str(span.get("font") or ""))
+        ):
+            kinds[i] = "math"  # `x` đứng liền sau `a₁`
 
     out: list[str] = []
     i = 0
@@ -295,6 +310,17 @@ def reattach(text: str, math: list[InlineMath]) -> str:
         return f"{{{{m{next(left[which])}}}}}"
 
     return finder.sub(_token, text)
+
+
+def keep_end_mark(source: str, translated: str, math: list[InlineMath]) -> str:
+    """Đặt lại dấu chú thích ở cuối đoạn (`…effect.¹`) nếu model bỏ mất."""
+    last = re.search(r"\{\{m(\d+)\}\}\s*$", source)
+    if last is None or last.group(1) in MATH_TOKEN_RE.findall(translated):
+        return translated
+    index = int(last.group(1)) - 1
+    if index >= len(math) or not re.fullmatch(r"<sup>[^<]*</sup>", math[index].markup):
+        return translated
+    return translated.rstrip() + last.group(0).rstrip()
 
 
 def same_tokens(source: str, translated: str) -> bool:

@@ -6,6 +6,7 @@ import pymupdf
 
 from app.documents.inline_math import (
     InlineMath,
+    keep_end_mark,
     reattach,
     renumber,
     restore,
@@ -286,3 +287,36 @@ def test_fraction_with_a_picture_bar_is_kept_whole() -> None:
         _span("where", 80, 118, 117.8, 12.0, "CMTI12"),
     ]
     assert [s["text"] for s in _stacked_parts(bars[0], spans, is_math_span)] == ["n", "2T"]
+
+
+def test_slightly_smaller_raised_and_lowered_digits_are_scripts() -> None:
+    """`<sup>` của trang web chỉ nhỏ bằng 0,83 lần chữ thường."""
+    regular, italic = "NimbusSans-Regular", "NimbusSans-Italic"
+    text, math = _tokenize(
+        ("The cost is ", _span(regular, 9.5, 100)),
+        ("a", _span(italic, 9.5, 100, 60)),
+        ("1", _span(regular, 7.88, 101.9, 65)),
+        ("x", _span(italic, 9.5, 100, 70)),
+        (" + ", _span(regular, 9.5, 100, 75)),
+        ("b", _span(italic, 9.5, 100, 80)),
+        ("2", _span(regular, 7.88, 96.8, 85)),
+        (" per box", _span(regular, 9.5, 100, 90)),
+    )
+    assert text == "The cost is {{m1}} per box"
+    assert math[0].markup == "<i>a</i><sub>1</sub><i>x</i> + <i>b</i><sup>2</sup>"
+
+
+def test_small_capitals_on_the_baseline_are_not_scripts() -> None:
+    text, math = _tokenize(
+        ("Section ", _span("Times-Roman", 10, 100)),
+        ("12", _span("Times-Roman", 8.4, 100, 40)),
+    )
+    assert text == "Section 12" and math == []
+
+
+def test_note_mark_at_the_end_is_put_back() -> None:
+    note, power = InlineMath("<sup>1</sup>", "1"), InlineMath("<i>b</i><sup>2</sup>", "b2")
+    assert keep_end_mark("A large effect.{{m1}}", "Tác động lớn.", [note]) == "Tác động lớn.{{m1}}"
+    assert keep_end_mark("A large effect.{{m1}}", "Tác động{{m1}} lớn.", [note]) == "Tác động{{m1}} lớn."
+    # Công thức bị mất thì không đoán chỗ
+    assert keep_end_mark("It equals {{m1}}", "Nó bằng b bình phương", [power]) == "Nó bằng b bình phương"

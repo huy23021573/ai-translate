@@ -225,6 +225,9 @@ def _paragraph_to_safe_html(paragraph: Any) -> str:
             .replace("\t", '<span class="docx-tab">&emsp;&emsp;</span>')
             .replace("\n", "<br/>")
         )
+        if run.font.superscript or run.font.subscript:
+            level = "sup" if run.font.superscript else "sub"
+            piece = f"<{level}>{piece}</{level}>"
         if run.font and run.font.color and run.font.color.rgb:
             piece = f'<span style="color:#{run.font.color.rgb}">{piece}</span>'
         if run.underline:
