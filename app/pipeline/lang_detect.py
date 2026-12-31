@@ -1,20 +1,25 @@
-"""Nhận diện nhanh ngôn ngữ nguồn: vi, en, ko, ja, zh-CN, zh-TW.
+"""Nhận diện nhanh ngôn ngữ nguồn: vi, en, ko, ja, zh-CN, zh-TW, các tiếng có hệ chữ riêng, châu Âu, Indonesia.
 
 Chạy hoàn toàn ngoại tuyến, không cần thư viện học máy:
 - Hangul -> `ko`
 - Hiragana / Katakana -> `ja`
 - Chữ Hán không kèm Kana -> so bộ chữ giản thể và phồn thể (`zh-CN` hoặc `zh-TW`)
 - Dấu chỉ có trong tiếng Việt -> `vi`
+- Chữ Kirin, Thái, Lào, Khmer, Devanagari, Ả Rập, Do Thái -> ngôn ngữ của hệ chữ đó (`scripts`)
+- Từ thường gặp của Pháp, Đức, Tây Ban Nha, Bồ Đào Nha, Ý, Indonesia (`latin_langs`)
 - Còn lại mặc định là `en`.
 """
 
 from __future__ import annotations
 
 import re
+from typing import get_args
 
 from app.models.schemas import DetectedLang
+from app.pipeline.latin_langs import LATIN_LANGS, count_english_words, guess_latin_language
+from app.pipeline.scripts import SCRIPT_RES, main_script
 
-_SUPPORTED_LANGS = {"vi", "en", "ko", "ja", "zh-CN", "zh-TW"}
+_SUPPORTED_LANGS = frozenset(get_args(DetectedLang))
 
 # Các khoảng mã Unicode
 _HANGUL_RE = re.compile(r"[\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]")
@@ -25,6 +30,8 @@ _CJK_HAN_RE = re.compile(r"[\u4E00-\u9FFF\u3400-\u4DBF]")
 _VI_EXCLUSIVE_RE = re.compile(
     r"[ăâđêôơưĂÂĐÊÔƠƯ\u1EA0-\u1EF9\u0128\u0129\u0168\u0169]"
 )
+# Như trên nhưng bỏ `â ê ô`, vì tiếng Pháp và Bồ Đào Nha cũng có
+_VI_ONLY_RE = re.compile(r"[ăđơưĂĐƠƯ\u1EA0-\u1EF9]")
 # Nguyên âm có dấu nói chung (trùng với tiếng Pháp/Tây Ban Nha, nên cần >=2 chữ hoặc khớp từ)
 _VI_ACCENT_RE = re.compile(
     r"[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ"
@@ -69,6 +76,8 @@ def detect_chinese_variant(text: str, *, default: DetectedLang = "zh-CN") -> Det
 
 
 def _looks_vietnamese(sample: str) -> bool:
+    if not _VI_ONLY_RE.search(sample) and guess_latin_language(sample) is not None:
+        return False
     exclusive_hits = len(_VI_EXCLUSIVE_RE.findall(sample))
     accent_hits = len(_VI_ACCENT_RE.findall(sample))
     word_hits = len(_VI_COMMON_WORDS_RE.findall(sample))
@@ -105,10 +114,11 @@ def detect_actual_language(text: str, *, chinese_default: DetectedLang = "zh-CN"
         if han_count > 0:
             return detect_chinese_variant(sample, default=chinese_default)
 
+    if script := main_script(sample):
+        return script  # type: ignore[return-value]
     if _looks_vietnamese(sample):
         return "vi"
-
-    return "en"
+    return guess_latin_language(sample) or "en"
 
 
 # Các chữ trong `_SIMPLIFIED_CHARS` cũng là kanji thông thường của tiếng Nhật
@@ -128,6 +138,7 @@ def is_language_neutral(text: str) -> bool:
         _HANGUL_RE.search(sample)
         or _JA_KANA_RE.search(sample)
         or _CJK_HAN_RE.search(sample)
+        or any(pattern.search(sample) for pattern in SCRIPT_RES.values())
         or _looks_vietnamese(sample)
     ):
         return False
@@ -151,6 +162,8 @@ def resolve_segment_language(text: str, dominant: DetectedLang) -> DetectedLang:
         return "ja"
     if dominant == "vi" and actual == "en" and not _EN_COMMON_WORDS_RE.search(sample):
         return "vi"  # tên riêng hoặc tiếng Việt gõ không dấu
+    if dominant in LATIN_LANGS and actual == "en" and not count_english_words(sample, dominant):
+        return dominant  # tiêu đề ngắn chưa đủ từ để nhận ra
     return actual
 
 

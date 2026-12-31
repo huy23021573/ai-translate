@@ -8,7 +8,7 @@ Những gì được giữ:
 - Đường viền, màu nền, biểu đồ, hình vector và ảnh
   (`PDF_REDACT_IMAGE_NONE` + `PDF_REDACT_LINE_ART_NONE` với `fill=False`)
 - Cỡ chữ chính, đậm/nghiêng, kiểu font có chân/không chân/đơn cách và màu chữ
-- Hiển thị đủ Unicode cho `vi`, `en`, `ja`, `ko`, `zh-CN`, `zh-TW`, giữ cỡ chữ gốc, dài thì xuống dòng
+- Hiển thị đủ chữ của mọi ngôn ngữ được hỗ trợ, giữ cỡ chữ gốc, dài thì xuống dòng
 """
 
 from __future__ import annotations
@@ -45,7 +45,7 @@ from app.documents.docx_translator import (
 )
 from app.documents.inline_math import (
     InlineMath,
-    keep_end_mark,
+    keep_note_marks,
     reattach,
     restore,
     same_tokens,
@@ -82,6 +82,7 @@ from app.documents.pdf_slots import (
     _note_pictures,
     _PdfTextSlot,
     _slots_from_scan,
+    face_right,
 )
 from app.documents.pdf_upright import (
     make_upright,
@@ -98,6 +99,9 @@ from app.pipeline.academic import (
     is_academic,
     reference_flags,
     resolve_document_tone,
+)
+from app.pipeline.scripts import (
+    RTL_LANGS,
 )
 
 
@@ -466,7 +470,7 @@ async def translate_pdf_bytes(
         academic = is_academic(options.tone, options.target_lang)
         page_widths = [float(page.rect.width) for page in doc]
         context = DocumentContext(text="\n\n".join(paragraphs))
-        archive = _build_font_archive()
+        archive = _build_font_archive(options.target_lang)
         stats: BatchTranslationStats | None = None
         page_metas: list[PdfPageMeta] = []
         all_slots: list[_PdfTextSlot] = []
@@ -486,6 +490,8 @@ async def translate_pdf_bytes(
             last_needed = min(page_total - 1, p_idx + 1) if academic else p_idx
             while len(page_starts) <= last_needed:
                 page_slots = await analyses[len(page_starts)]
+                if options.target_lang in RTL_LANGS:
+                    face_right(page_slots, source[len(page_starts)])
                 page_starts.append(len(all_slots))
                 all_slots.extend(page_slots)
 
@@ -563,7 +569,7 @@ async def translate_pdf_bytes(
                         ),
                     )
                     for g, text in zip(broken, retried):
-                        translated_groups[g] = keep_end_mark(
+                        translated_groups[g] = keep_note_marks(
                             source_segments[g], reattach(text, group_math[g]), group_math[g]
                         )
                 if part is not None:

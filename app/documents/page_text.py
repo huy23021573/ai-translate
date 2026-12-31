@@ -16,6 +16,7 @@ from typing import Any
 
 from app.documents.inline_math import is_math_span
 from app.documents.math_pictures import mark_unreadable_fonts, merge_stacked_math
+from app.pipeline.scripts import plain_arabic
 
 # `(hình đầu, hình cuối, ký tự đầu)` trong Cambria Math; các dòng cuối là bản vẽ nhỏ hơn
 # của cùng những chữ đó, dùng cho chỉ số trên và dưới
@@ -311,9 +312,11 @@ def find_erased_letters(
         if _is_watermark(span):
             continue
         upright = abs(float(span["dir"][0]) - 1.0) < 0.05
-        for _code, _glyph, origin, bbox in span["chars"]:
+        for code, _glyph, origin, bbox in span["chars"]:
             if _point(origin) in left or bbox[2] <= bbox[0]:
                 continue
+            if code in {32, 160}:
+                continue  # Dấu cách cuối dòng nằm ngoài khung; chép lại nó chỉ kéo theo vụn của chữ bên cạnh
             middle = pymupdf.Point((bbox[0] + bbox[2]) / 2, origin[1] - size * 0.3)
             if any(
                 area.x0 - 0.3 <= middle.x <= area.x1 + 0.3
@@ -356,32 +359,121 @@ def _is_watermark(span: dict[str, Any]) -> bool:
     return min(abs(float(value)) for value in span["dir"]) > 0.08
 
 
-def restore_watermark(before: Any, after: Any) -> None:
-    """Vẽ lại, nằm dưới nội dung, các chữ của dấu chìm đã bị xóa lây khi thay chữ nằm trên nó."""
+def _watermark_font(page: Any, span: dict[str, Any], codes: set[int]) -> Any | None:
+    """Font của dấu chìm: lấy từ file nếu đọc được, không thì font chuẩn cùng kiểu; `None` nếu thiếu chữ."""
     import pymupdf
 
-    marks = [span for span in before.get_texttrace() if _is_watermark(span)]
-    if not marks:
-        return
-    left = {_point(char[2]) for span in after.get_texttrace() for char in span["chars"]}
-    for span in marks:
-        lost = [c for c in span["chars"] if _point(c[2]) not in left and c[0] > 32]
-        if not lost or span.get("type") == 3:
+    name = str(span.get("font") or "")
+    for xref, ext, _kind, base, *_ in page.get_fonts(full=True):
+        if ext != "n/a" and base.split("+")[-1] == name.split("+")[-1]:
+            try:
+                font = pymupdf.Font(fontbuffer=page.parent.extract_font(xref)[3])
+            except (RuntimeError, ValueError):
+                continue
+            if all(font.has_glyph(code) for code in codes):
+                return font
+    heavy = bool(re.search(r"bold|black|heavy", name, re.I)) or bool(int(span.get("flags") or 0) & 16)
+    slanted = bool(re.search(r"italic|oblique", name, re.I))
+    serif = bool(re.search(r"times|serif|roman|georgia|garamond", name, re.I)) and "sans" not in name.lower()
+    style = 2 * heavy + slanted
+    base_name = (("tiro", "tiit", "tibo", "tibi") if serif else ("helv", "heit", "hebo", "hebi"))[style]
+    for candidate in (base_name, "china-s"):
+        font = pymupdf.Font(candidate)
+        if all(font.has_glyph(code) for code in codes):
+            return font
+    return None
+
+
+def draw_watermark(source: Any, target: Any, marks: list[tuple[dict[str, Any], list[Any]]], drop: float = 0.0) -> None:
+    """Vẽ các chữ của dấu chìm nằm dưới nội dung của `target`, hạ xuống `drop`."""
+    import pymupdf
+
+    for span, chars in marks:
+        font = _watermark_font(source, span, {char[0] for char in chars})
+        if font is None:
             continue
         cos, sin = (float(value) for value in span["dir"])
         # Tọa độ trang hướng xuống dưới, nên góc quay đổi dấu
         turn = pymupdf.Matrix(cos, -sin, sin, cos, 0, 0)
-        for code, _glyph, origin, _bbox in lost:
-            name = "helv" if code < 256 else "china-s"
-            font = pymupdf.Font(name)
-            if not font.has_glyph(code):
-                continue
-            writer = pymupdf.TextWriter(after.rect)
-            writer.append(origin, chr(code), font=font, fontsize=float(span["size"]))
+        for code, _glyph, origin, _bbox in chars:
+            at = pymupdf.Point(origin) + (0, drop)
+            writer = pymupdf.TextWriter(target.rect)
+            writer.append(at, chr(code), font=font, fontsize=float(span["size"]))
             writer.write_text(
-                after, color=span["color"], opacity=float(span.get("opacity") or 1.0),
-                overlay=False, morph=(pymupdf.Point(origin), turn),
+                target, color=span["color"], opacity=float(span.get("opacity") or 1.0),
+                overlay=False, morph=(at, turn),
             )
+
+
+def restore_watermark(before: Any, after: Any) -> None:
+    """Vẽ lại, nằm dưới nội dung, các chữ của dấu chìm đã bị xóa lây khi thay chữ nằm trên nó."""
+    marks = [span for span in before.get_texttrace() if _is_watermark(span) and span.get("type") != 3]
+    if not marks:
+        return
+    left = {_point(char[2]) for span in after.get_texttrace() for char in span["chars"]}
+    lost = [
+        (span, [c for c in span["chars"] if _point(c[2]) not in left and c[0] > 32]) for span in marks
+    ]
+    draw_watermark(before, after, [item for item in lost if item[1]])
+
+
+def lift_watermark(page: Any, copies: list[Any]) -> list[tuple[dict[str, Any], list[Any]]]:
+    """Gỡ dấu chìm khỏi các bản sao của trang để vẽ lại nguyên vẹn sau khi trang giãn ra.
+
+    Trả về danh sách rỗng, và không đụng tới bản sao nào, nếu không gỡ được trọn vẹn.
+    """
+    import pymupdf
+
+    trace = page.get_texttrace()
+    marks = [
+        (span, [c for c in span["chars"] if c[0] > 32]) for span in trace if _is_watermark(span)
+    ]
+    marks = [item for item in marks if item[1]]
+    if not marks or any(
+        span.get("type") == 3 or _watermark_font(page, span, {c[0] for c in chars}) is None
+        for span, chars in marks
+    ):
+        return []
+    area = page.rect.width * page.rect.height
+    behind = [d["rect"] for d in page.get_drawings() if d.get("fill")]
+    behind += [pymupdf.Rect(info["bbox"]) for info in page.get_image_info()]
+    behind = [rect & page.rect for rect in behind if rect.intersects(page.rect)]
+    if any(rect.width * rect.height > area * 0.5 for rect in behind):
+        return []  # Nền phủ kín trang sẽ che mất dấu chìm vẽ bên dưới nó
+    others = [
+        pymupdf.Rect(char[3]) for span in trace if not _is_watermark(span)
+        for char in span["chars"] if char[0] > 32
+    ]
+    spots: list[Any] = []
+    for span, chars in marks:
+        cos, sin = (float(value) for value in span["dir"])
+        size = float(span["size"])
+        for char in chars:
+            box = pymupdf.Rect(char[3])
+            x, y = char[2]
+            spot = next(
+                (
+                    pymupdf.Rect(px - 0.2, py - 0.2, px + 0.2, py + 0.2)
+                    for along in (0.25, 0.15, 0.35, 0.08, 0.45)
+                    for up in (0.35, 0.2, 0.5, 0.1, 0.6)
+                    for px, py in [(
+                        x + size * (along * cos + up * sin), y + size * (along * sin - up * cos),
+                    )]
+                    if box.contains((px, py))
+                    and not any(o.x0 - 1 < px < o.x1 + 1 and o.y0 - 1 < py < o.y1 + 1 for o in others)
+                ),
+                None,
+            )
+            if spot is None:
+                return []
+            spots.append(spot)
+    for copy in copies:
+        for spot in spots:
+            copy.add_redact_annot(spot, fill=False)
+        copy.apply_redactions(
+            images=pymupdf.PDF_REDACT_IMAGE_NONE, graphics=pymupdf.PDF_REDACT_LINE_ART_NONE
+        )
+    return marks
 
 
 def read_page_text(page: Any) -> dict[str, Any]:
@@ -410,7 +502,7 @@ def read_page_text(page: Any) -> dict[str, Any]:
             spans.extend(line["spans"])
     mark_unreadable_fonts(page, spans, is_math_span)
     for span in spans:
-        span["text"] = _CONTROL_CHARS_RE.sub(" ", span["text"])
+        span["text"] = plain_arabic(_CONTROL_CHARS_RE.sub(" ", span["text"]))
         if re.match(r"(?:\w{6}\+)?Adv(?:P|TT|OT|PS|Math)", str(span.get("font") or "")):
             span["text"] = span["text"].translate(_PUBLISHER_SIGNS)
         _trim_height(span)

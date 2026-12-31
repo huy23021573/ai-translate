@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -27,16 +28,19 @@ from app.pipeline.academic import (
     find_cjk_reference_titles,
     gloss_first_grounding,
     is_academic,
+    missing_codes,
     missing_numbers,
     split_reference_sections,
     vietnamese_number_style,
     with_academic_terms,
 )
+from app.pipeline.added_only import has_added_only
 from app.pipeline.cache import CachedTranslation, TranslationCache, build_cache_key
 from app.pipeline.chunker import TextChunk
 from app.pipeline.glossary import Glossary, GlossaryMatch, filter_safe_default_dnt
 from app.pipeline.lang_detect import resolve_segment_language, resolve_source_language
 from app.pipeline.lang_runs import plan_chunks
+from app.pipeline.negation import has_reversed_prohibition
 from app.pipeline.postprocess import (
     build_fidelity_retry_note,
     build_leak_retry_note,
@@ -44,7 +48,9 @@ from app.pipeline.postprocess import (
     clean_translation_output,
     find_leaked_source_segments,
     find_sentences_with_leaks,
+    find_stray_scripts,
     find_untranslated_lines,
+    has_added_weekday,
     has_broken_formulas,
     looks_truncated,
     replace_leaked_segment_cleanly,
@@ -55,6 +61,7 @@ from app.providers.base import (
     ProviderRequest,
     TranslationProvider,
 )
+from app.providers.script_guard import GUARDED_LANGS
 from app.routing.fallback import ProviderAttempts
 from app.routing.router import RoutingDecision, TranslationRouter
 
@@ -295,6 +302,7 @@ class TranslationService:
         format_warnings = check_format_integrity(request.text, final_text)
         is_paper = is_academic(request.tone, request.target_lang)
         lost_numbers = missing_numbers(request.text, final_text) if is_paper else []
+        lost_numbers += [code for code in missing_codes(request.text, final_text) if code not in lost_numbers]
         if lost_numbers:
             format_warnings.append(f"number_mismatch:{', '.join(lost_numbers[:8])}")
         # Danh mục tham khảo được phép giữ chữ viết gốc
@@ -308,15 +316,21 @@ class TranslationService:
             source_lang=leak_lang,
             target_lang=request.target_lang,
             allowed_terms=allowed_terms,
+            source_text=request.text,
         )
         if remaining_leaks:
             format_warnings.append(f"cjk_leakage:{','.join(remaining_leaks[:5])}")
+        reversed_meaning = has_reversed_prohibition(
+            request.text, final_text, source_lang=job.detected_lang, target_lang=request.target_lang
+        )
+        if reversed_meaning:
+            format_warnings.append("prohibition_may_be_reversed")
         incomplete = self._is_incomplete(chunks, final_text, request, allowed_terms)
         if incomplete:
             format_warnings.append("untranslated_or_missing_text")
 
         # Chỉ lưu cache bản dịch sạch, không sót chữ của ngôn ngữ nguồn
-        if final_text and not remaining_leaks and not incomplete and not lost_numbers:
+        if final_text and not (remaining_leaks or incomplete or lost_numbers or reversed_meaning):
             await self.cache.set(
                 job.cache_key,
                 CachedTranslation(
@@ -450,7 +464,51 @@ class TranslationService:
         academic = is_academic(base_request.tone, base_request.target_lang)
 
         def _lost_numbers(candidate: str) -> list[str]:
-            return missing_numbers(base_request.text, candidate) if academic else []
+            lost = missing_numbers(base_request.text, candidate)
+            if academic:
+                return lost
+            # Số ngắn hay được viết bằng chữ, năm Phật lịch được đổi ra dương lịch
+            is_thai = base_request.source_lang == "th"
+            # Ngày viết liền như `31.12.2028` vẫn còn đủ số
+            written = re.sub(r"[.,\s]", "", candidate)
+            return [
+                n for n in lost
+                if (sum(ch.isdigit() for ch in n) >= 3 or re.search(r"\d[.,]\d", n))
+                and re.sub(r"[.,]", "", n) not in written
+                and not (is_thai and re.fullmatch(r"2[45]\d\d", n))
+            ]
+
+        def _reversed(candidate: str) -> bool:
+            return has_reversed_prohibition(
+                base_request.text,
+                candidate,
+                source_lang=base_request.source_lang,
+                target_lang=base_request.target_lang,
+            )
+
+        def _other_words(candidate: str) -> list[str]:
+            if base_request.target_lang not in GUARDED_LANGS:
+                return find_stray_scripts(base_request.text, candidate)
+            return find_leaked_source_segments(
+                candidate,
+                source_lang=base_request.source_lang,
+                target_lang=base_request.target_lang,
+                allowed_terms=allowed_terms,
+                source_text=base_request.text,
+            )
+
+        def _only_added(candidate: str) -> bool:
+            return has_added_only(
+                base_request.text,
+                candidate,
+                source_lang=base_request.source_lang,
+                target_lang=base_request.target_lang,
+            )
+
+        def _changed_meaning(candidate: str) -> bool:
+            return (
+                _reversed(candidate) or _only_added(candidate) or has_added_weekday(base_request.text, candidate)
+            )
 
         def _untranslated(candidate: str) -> list[str]:
             return find_untranslated_lines(
@@ -460,7 +518,9 @@ class TranslationService:
         def _problems(candidate: str) -> int:
             return int(has_broken_formulas(base_request.text, candidate)) + len(
                 _lost_numbers(candidate)
-            ) + len(_untranslated(candidate)) + int(
+            ) + len(missing_codes(base_request.text, candidate)) + len(_untranslated(candidate)) + 3 * int(_reversed(candidate)) + 3 * int(
+                _only_added(candidate)
+            ) + 3 * int(has_added_weekday(base_request.text, candidate)) + len(_other_words(candidate)) + int(
                 looks_truncated(
                     base_request.text, candidate, target_lang=base_request.target_lang
                 )
@@ -469,10 +529,18 @@ class TranslationService:
         before = _problems(cleaned_translation)
         if not before:
             return cleaned_translation, 0, 0
+        preferred = base_request.preferred_model
+        active = self._resolve_active_model_name(provider, preferred)
+        changed_meaning = _changed_meaning(cleaned_translation)
+        if changed_meaning and is_translategemma_model(active):
+            # TranslateGemma dịch lại vẫn sai y như cũ, model biết làm theo lời dặn thì sửa được
+            models = getattr(provider, "available_models", None) or []
+            preferred = next((m for m in models if not is_translategemma_model(m)), preferred)
         try:
             result = await provider.translate(
                 replace(
                     base_request,
+                    preferred_model=preferred,
                     retry_note=build_fidelity_retry_note(
                         base_request.target_lang,
                         _lost_numbers(cleaned_translation),
@@ -534,6 +602,7 @@ class TranslationService:
             source_lang=base_request.source_lang,
             target_lang=base_request.target_lang,
             allowed_terms=allowed_cjk_terms,
+            source_text=base_request.text,
         )
         if not broken_sentences:
             return cleaned_translation, False, 0, 0
@@ -578,6 +647,7 @@ class TranslationService:
                             source_lang=base_request.source_lang,
                             target_lang=base_request.target_lang,
                             allowed_terms=allowed_cjk_terms,
+                            source_text=base_request.text,
                         )
                         if len(new_leaks) < len(remaining_leaks):
                             current_sent = fixed_sent
@@ -587,7 +657,8 @@ class TranslationService:
                     pass
 
             # Bước 2: dịch riêng từng cụm ngắn vẫn còn sót.
-            for seg in remaining_leaks:
+            # Vụn chữ của hệ chữ lạ nằm giữa từ, dịch riêng chỉ ra chữ vô nghĩa
+            for seg in (s for s in remaining_leaks if not find_stray_scripts("", s)):
                 phrase_req = replace(
                     base_request,
                     text=seg,
@@ -609,11 +680,14 @@ class TranslationService:
                     repaired_phrase = clean_translation_output(
                         phrase_res.translated_text, source_text=seg
                     )
-                    if repaired_phrase and not find_leaked_source_segments(
+                    # Câu dài hơn hẳn cụm gốc là lời model hỏi lại, không phải bản dịch
+                    fits = len(repaired_phrase) <= max(24, len(seg) * 5)
+                    if repaired_phrase and fits and not find_leaked_source_segments(
                         repaired_phrase,
                         source_lang=base_request.source_lang,
                         target_lang=base_request.target_lang,
                         allowed_terms=allowed_cjk_terms,
+                        source_text=base_request.text,
                     ):
                         current_sent = replace_leaked_segment_cleanly(
                             current_sent,

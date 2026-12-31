@@ -51,6 +51,16 @@ _CARD_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d[ \-]?){13,19}(?!\d)")
 _CONFIDENTIAL_MARKER_RE = re.compile(
     r"(?i)\b(?:strictly\s+confidential|top\s+secret|internal\s+only|do\s+not\s+distribute)\b"
     r"|tài\s*liệu\s*mật|tuyệt\s*mật|lưu\s*hành\s*nội\s*bộ"
+    r"|\b(?:strictement\s+confidentiel(?:le)?s?|(?:à|pour)\s+usage\s+interne|ne\s+pas\s+diffuser"
+    r"|streng\s+(?:vertraulich|geheim)|nur\s+für\s+den\s+(?:internen\s+gebrauch|dienstgebrauch)"
+    r"|estrictamente\s+confidencial(?:es)?|(?:para|de)\s+uso\s+interno|no\s+distribuir"
+    r"|estritamente\s+confidencia(?:l|is)|não\s+distribuir"
+    r"|strettamente\s+(?:riservat|confidenzial)[oaei]|(?:per|ad)\s+uso\s+interno|non\s+divulgare"
+    r"|строго\s+конфиденциально|совершенно\s+секретно|для\s+(?:служебного|внутреннего)\s+пользования"
+    r"|sangat\s+rahasia|(?:hanya\s+)?untuk\s+(?:kalangan|penggunaan)\s+internal)\b"
+    r"|ลับ(?:ที่สุด|มาก|เฉพาะ)|เอกสารลับ|ห้ามเผยแพร่|ใช้ภายในเท่านั้น|ລັບສຸດຍອດ|ເອກະສານລັບ"
+    r"|សម្ងាត់បំផុត|ឯកសារសម្ងាត់|(?:अति|परम)\s+गोपनीय|केवल\s+आंतरिक\s+उपयोग"
+    r"|سري\s+(?:للغاية|جد[اًا]+)|للاستخدام\s+الداخلي|סודי\s+ביותר|לשימוש\s+פנימי"
 )
 
 

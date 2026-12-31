@@ -16,6 +16,7 @@ from app.documents.paddle_layout import (
 from app.documents.pdf_fonts import (
     _CJK_CHAR_RE,
 )
+from app.pipeline.scripts import COMPLEX_LANGS, SCRIPT_RES
 
 
 def _detect_table_cells(
@@ -281,6 +282,9 @@ def _extract_ruled_segments(
     return h_lines, v_lines
 
 
+_COMPLEX_TEXT_RE = re.compile("|".join(SCRIPT_RES[lang].pattern for lang in sorted(COMPLEX_LANGS)))
+
+
 def _is_text_not_picture(region: PaddleLayoutRegion, text_dict: dict[str, Any]) -> bool:
     """Mô hình bố cục đôi khi coi cả một trang chữ là hình: trong đó đa số là các câu dài."""
     if region.kind != "protected":
@@ -295,6 +299,9 @@ def _is_text_not_picture(region: PaddleLayoutRegion, text_dict: dict[str, Any]) 
         ]
         for line in inside:
             text = "".join(span["text"] for span in line["spans"])
+            high = line["bbox"][3] - line["bbox"][1]
+            if region.rect.height <= high * 2.5 and len(_COMPLEX_TEXT_RE.findall(text)) >= 4:
+                return True  # Mô hình bố cục ít gặp chữ Ả Rập, Thái, Hindi... nên hay coi một dòng chữ là hình
             count = len(re.findall(r"[^\W\d_]", text))
             letters += count
             # Cột báo hẹp: dòng ngắn hơn nhưng nhiều dòng xếp thẳng lề trái

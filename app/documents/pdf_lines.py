@@ -30,7 +30,7 @@ from app.documents.pdf_tables import (
 _FOOTNOTE_START_RE = re.compile(r"^\s*([*∗†‡§¶]+|\d{1,2})\s?(?=[^\W\d_])")
 
 
-_BULLET_START_RE = re.compile(r"^\s*(?:[•●▪◦\-–—*]|\d+[.)]|[a-zA-Z][.)])\s+")
+_BULLET_START_RE = re.compile(r"^\s*(?:[•●▪◦○◯■□◆◇►▶‣➢➤✓✔\-–—*]|\d+[.)]|[a-zA-Z][.)])\s+")
 
 
 _RTL_RE = re.compile(r"[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufeff]")
@@ -105,8 +105,13 @@ def _find_code_lines(fragments: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
-def _join_rtl_rows(fragments: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Nối các mảnh cùng dòng của chữ viết từ phải sang trái, mảnh bên phải đọc trước."""
+def _join_rtl_rows(
+    fragments: list[dict[str, Any]], walls: list[tuple[float, float, float]]
+) -> list[dict[str, Any]]:
+    """Nối các mảnh cùng dòng của chữ viết từ phải sang trái, mảnh bên phải đọc trước.
+
+    `walls` là đường kẻ dọc và mép hình: chữ ở hai bên là hai phần riêng.
+    """
     result: list[dict[str, Any]] = []
     for frag in sorted(fragments, key=lambda f: -f["rect"].x1):
         b = frag["rect"]
@@ -120,6 +125,10 @@ def _join_rtl_rows(fragments: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 and (frag.get("region_id") is not None or prev["block_idx"] == frag["block_idx"])
                 and min(a.y1, b.y1) - max(a.y0, b.y0) >= min(a.height, b.height) * 0.6
                 and a.x0 - b.x1 <= frag["size"] * 3
+                and not (
+                    a.x0 - b.x1 > frag["size"] * 0.5
+                    and _has_vertical_rule_between(b.x1, a.x0, b.y0, b.y1, walls)
+                )
             ):
                 prev["text"] = f"{prev['text'].strip()} {frag['text'].strip()}"
                 prev["rect"] = a | b
@@ -129,6 +138,27 @@ def _join_rtl_rows(fragments: list[dict[str, Any]]) -> list[dict[str, Any]]:
         else:
             result.append(dict(frag))
     return result
+
+
+def _split_at_rules(
+    spans: list[dict[str, Any]], v_lines: list[tuple[float, float, float]]
+) -> list[list[dict[str, Any]]]:
+    """Tách các mảnh nằm ở hai bên một đường kẻ dọc, giữ nguyên thứ tự đọc.
+
+    Mép của vệt tô màu cũng là nét dọc nhưng nằm sát chữ, còn đường kẻ ô thì cách chữ một khoảng.
+    """
+    parts: list[list[dict[str, Any]]] = []
+    for span in spans:
+        if parts:
+            a, b = parts[-1][-1]["bbox"], span["bbox"]
+            left, right = min(a[2], b[2]), max(a[0], b[0])
+        if not parts or (
+            right - left > span["size"] * 0.5
+            and _has_vertical_rule_between(left, right, span["bbox"][1], span["bbox"][3], v_lines)
+        ):
+            parts.append([])
+        parts[-1].append(span)
+    return [part for part in parts if any(span["text"].strip() for span in part)]
 
 
 def _split_by_size(spans: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
@@ -224,7 +254,7 @@ def _split_line_into_column_fragments(
 
     if is_rtl and prev_cell is None:
         # Chữ viết từ phải sang trái: giữ thứ tự đọc của file, không xếp theo vị trí
-        clusters = [in_order]
+        clusters = _split_at_rules(in_order, v_lines)
     else:
         clusters = [part for cluster in clusters for part in _split_by_size(cluster)]
 

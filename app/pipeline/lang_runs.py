@@ -12,11 +12,10 @@ from app.pipeline.lang_detect import (
     is_language_neutral,
     resolve_segment_language,
 )
-
-CJK_LANGS = frozenset({"ja", "ko", "zh-CN", "zh-TW"})
+from app.pipeline.postprocess import CJK_LANGS
 
 _FENCE_OR_LINE_RE = re.compile(r"```[\s\S]*?```|[^\n]*\n|[^\n]+")
-_SENTENCE_GAP_RE = re.compile(r"(?<=[.!?。！？])\s+|(?<=[。！？])(?=\S)")
+_SENTENCE_GAP_RE = re.compile(r"(?<=[.!?。！？।។؟۔])\s+|(?<=[。！？])(?=\S)")
 
 
 @dataclass(slots=True)

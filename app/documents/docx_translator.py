@@ -41,6 +41,10 @@ from app.documents.docx_paragraph import (
     visible_runs,
     write_paragraph,
 )
+from app.documents.docx_scripts import (
+    match_paragraph,
+    prepare_styles,
+)
 from app.documents.options import TranslationOptions
 from app.pipeline.academic import resolve_document_tone
 
@@ -553,6 +557,7 @@ async def translate_docx_bytes(
             "Không đọc được cấu trúc file Word. Vui lòng kiểm tra file .docx không bị hỏng hoặc đặt mật khẩu."
         ) from exc
 
+    prepare_styles(doc, options.target_lang)
     notes = _read_notes(doc)
     paragraphs = _collect_all_paragraphs(doc) + [p for _, _, items in notes for p in items]
     slots: list[ParagraphSlot] = []
@@ -668,6 +673,7 @@ async def translate_docx_bytes(
         for index in range(first, last + 1):
             s_start, s_end = (edge - part_start for edge in slot_segment_slices[index])
             write_paragraph(slots[index], translated_segments[s_start:s_end])
+            match_paragraph(slot_paragraphs[index], options.target_lang)
         if on_segments is not None:
             final = {n: _paragraph_to_safe_html(slot_paragraphs[n]) for n in range(first, last + 1)}
             changed = [

@@ -27,7 +27,10 @@ _PROTECTED_RE = re.compile(
 )
 
 # Tìm ranh giới câu theo dấu câu tiếng Anh và CJK.
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?。！？])\s+|(?<=[。！？])(?=\S)")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?。！？।។؟۔])\s+|(?<=[。！？])(?=\S)")
+# Dấu phẩy trong số như `1,250` không phải chỗ ngắt
+_CLAUSE_END_RE = re.compile(r"[,;:،؛](?=\s)|[，、；：]")
+_MAX_WHOLE_SENTENCE = 900
 
 
 @dataclass(slots=True)
@@ -118,28 +121,28 @@ def _split_oversized_paragraph(para: str, max_chars: int) -> list[str]:
     return _split_by_sentences(para, max_chars)
 
 
+def _split_at_clauses(text: str, max_chars: int) -> list[str]:
+    """Cách cuối cùng: cắt câu quá dài ở dấu phẩy, chấm phẩy; không có thì ở khoảng trắng."""
+    pieces: list[str] = []
+    rest = text.strip()
+    while len(rest) > max_chars:
+        window = rest[: max_chars + 1]
+        cuts = [m.end() for m in _CLAUSE_END_RE.finditer(window) if m.end() > max_chars * 0.4]
+        at = cuts[-1] if cuts else window.rfind(" ")
+        if not 0 < at <= max_chars:
+            at = max_chars
+        pieces.append(rest[:at].strip())
+        rest = rest[at:].strip()
+    return [*pieces, rest] if rest else pieces
+
+
 def _split_by_sentences(text: str, max_chars: int) -> list[str]:
     sentences = split_sentences(text)
     if len(sentences) <= 1:
-        if len(text) <= max_chars:
+        # Một câu bị cắt đôi thì phần đuôi được dịch rời rồi dán vào cuối, nên cho phép dài hơn giới hạn
+        if len(text) <= max(max_chars, min(max_chars * 3, _MAX_WHOLE_SENTENCE)):
             return [text]
-        # Cách cuối cùng: cắt theo khoảng trắng nếu một câu dài hơn max_chars.
-        words = text.split(" ")
-        if len(words) <= 1:
-            return [text[i : i + max_chars] for i in range(0, len(text), max_chars)]
-        pieces: list[str] = []
-        buf = ""
-        for word in words:
-            if not buf:
-                buf = word
-            elif len(buf) + 1 + len(word) <= max_chars:
-                buf = f"{buf} {word}"
-            else:
-                pieces.append(buf)
-                buf = word
-        if buf:
-            pieces.append(buf)
-        return pieces
+        return _split_at_clauses(text, max_chars)
 
     chunks: list[str] = []
     current = ""

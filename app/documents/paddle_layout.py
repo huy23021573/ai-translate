@@ -136,10 +136,15 @@ def _get_layout_detector(model_name: str) -> Any | None:
             return None
 
 
+# PaddleOCR không có bộ đọc cho các chữ này; đọc bằng bộ khác chỉ ra chữ vô nghĩa
+_UNREADABLE_LANGS = frozenset({"lo", "km", "he"})
+
+
 def _ocr_model_for_source(source_lang: str) -> str:
     """Model nhận chữ theo hệ chữ; tiếng Trung, Nhật, Anh dùng chung một model."""
     scripts = {
         "vi": "latin", "fr": "latin", "de": "latin", "es": "latin", "it": "latin", "pt": "latin",
+        "id": "latin",
         "ko": "korean", "ru": "eslav", "ar": "arabic", "th": "th", "hi": "devanagari",
     }  # fmt: skip
     script = scripts.get(source_lang)
@@ -147,6 +152,8 @@ def _ocr_model_for_source(source_lang: str) -> str:
 
 
 def _get_ocr_engine(source_lang: str) -> Any | None:
+    if source_lang in _UNREADABLE_LANGS:
+        return None
     model = _ocr_model_for_source(source_lang)
     with _OCR_LOCK:
         if model in _OCR_UNAVAILABLE:

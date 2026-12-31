@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import re
+import struct
 import sys
 import unicodedata
 from functools import (
+    cache,
     lru_cache,
 )
 from pathlib import (
@@ -14,6 +16,9 @@ from pathlib import (
 from typing import (
     Any,
 )
+
+from app.pipeline.postprocess import CJK_LANGS
+from app.pipeline.scripts import COMPLEX_LANGS, RTL_LANGS, UNSPACED_CHAR_RE, plain_arabic
 
 _CJK_CHAR_RE = re.compile(
     r"[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF]"
@@ -52,18 +57,107 @@ _FONT_FILES: dict[str, tuple[tuple[str, str, str, str], ...]] = {
 }
 
 
+# Font của các hệ chữ riêng: `(thường, đậm)`. Các chữ này không có kiểu nghiêng.
+# Trung, Nhật, Hàn cũng cần: font có sẵn của MuPDF không có kiểu đậm nên tiêu đề hiện thành chữ thường.
+_NOTO_CJK = ("NotoSansCJK-Regular.ttc", "NotoSansCJK-Bold.ttc")
+_LEELAWADEE = ("leelawui.ttf", "leelauib.ttf")
+_SCRIPT_FONT_FILES: dict[str, tuple[tuple[str, str], ...]] = {
+    "th": (_LEELAWADEE, ("NotoSansThai-Regular.ttf", "NotoSansThai-Bold.ttf")),
+    "lo": (_LEELAWADEE, ("NotoSansLao-Regular.ttf", "NotoSansLao-Bold.ttf")),
+    "km": (_LEELAWADEE, ("NotoSansKhmer-Regular.ttf", "NotoSansKhmer-Bold.ttf")),
+    "hi": (("nirmala.ttc", "nirmala.ttc"), ("nirmala.ttf", "nirmalab.ttf"),
+           ("NotoSansDevanagari-Regular.ttf", "NotoSansDevanagari-Bold.ttf")),
+    "ar": (("arial.ttf", "arialbd.ttf"), ("NotoSansArabic-Regular.ttf", "NotoSansArabic-Bold.ttf"),
+           ("DejaVuSans.ttf", "DejaVuSans-Bold.ttf")),
+    "he": (("arial.ttf", "arialbd.ttf"), ("LiberationSans-Regular.ttf", "LiberationSans-Bold.ttf"),
+           ("DejaVuSans.ttf", "DejaVuSans-Bold.ttf")),
+    "zh-CN": (("msyh.ttc", "msyhbd.ttc"), _NOTO_CJK),
+    "zh-TW": (("msjh.ttc", "msjhbd.ttc"), _NOTO_CJK),
+    "ja": (("YuGothM.ttc", "YuGothB.ttc"), ("YuGothR.ttc", "YuGothB.ttc"), _NOTO_CJK),
+    "ko": (("malgun.ttf", "malgunbd.ttf"), _NOTO_CJK),
+}  # fmt: skip
+_RTL_CATEGORY_FILES = {"serif": ("times.ttf", "timesbd.ttf"), "mono": ("cour.ttf", "courbd.ttf")}
+# Khoảng cách dòng `(thường, khi thiếu chỗ)`: các chữ có dấu chồng lên trên và xuống dưới cần cao hơn
+_LINE_HEIGHTS = {
+    "th": (1.35, 1.22), "lo": (1.35, 1.22), "km": (1.5, 1.38), "hi": (1.38, 1.28), "ar": (1.25, 1.16),
+}  # fmt: skip
+
+
+def line_heights(target_lang: str) -> tuple[float, float]:
+    return _LINE_HEIGHTS.get(target_lang, (1.16, 1.08))
+
+
+def _face_from_collection(data: bytes, weight: int) -> bytes:
+    """Lấy một kiểu ra khỏi file `.ttc`, vì MuPDF chỉ đọc kiểu đầu tiên nên chữ đậm bị mất."""
+    if data[:4] != b"ttcf":
+        return data
+    count = struct.unpack(">I", data[8:12])[0]
+    best: tuple[int, list[tuple[bytes, int, int, int]], bytes] | None = None
+    for at in struct.unpack(f">{count}I", data[12 : 12 + 4 * count]):
+        tables = [
+            struct.unpack(">4sIII", data[at + 12 + 16 * n : at + 28 + 16 * n])
+            for n in range(struct.unpack(">H", data[at + 4 : at + 6])[0])
+        ]
+        os2 = next((offset for tag, _, offset, _ in tables if tag == b"OS/2"), None)
+        actual = struct.unpack(">H", data[os2 + 4 : os2 + 6])[0] if os2 is not None else 400
+        if best is None or abs(actual - weight) < best[0]:
+            best = (abs(actual - weight), tables, data[at : at + 12])
+    if best is None:
+        return data
+    _, tables, header = best
+    directory, body = b"", b""
+    start = 12 + 16 * len(tables)
+    for tag, checksum, offset, length in tables:
+        directory += struct.pack(">4sIII", tag, checksum, start + len(body), length)
+        body += data[offset : offset + length] + b"\0" * (-length % 4)
+    return header + directory + body
+
+
+@cache
+def _script_fonts(target_lang: str, category: str) -> tuple[tuple[str, bytes], ...]:
+    """`(tên, nội dung)` của font thường và font đậm cho ngôn ngữ có hệ chữ riêng."""
+    if target_lang not in _SCRIPT_FONT_FILES:
+        return ()
+    families = list(_SCRIPT_FONT_FILES[target_lang])
+    if target_lang in RTL_LANGS and category in _RTL_CATEGORY_FILES:
+        families.insert(0, _RTL_CATEGORY_FILES[category])
+    available = _available_fonts()
+    for family in families:
+        paths = [available.get(name.lower()) for name in family]
+        if all(paths):
+            return tuple(
+                (f"{target_lang}-{category}-{weight}.ttf", _face_from_collection(path.read_bytes(), weight))
+                for path, weight in zip(paths, (400, 700))
+            )
+    return ()
+
+
+@cache
+def _measuring_font(target_lang: str, category: str, bold: bool) -> Any | None:
+    import pymupdf
+
+    fonts = _script_fonts(target_lang, category)
+    return pymupdf.Font(fontbuffer=fonts[bool(bold)][1]) if fonts else None
+
+
 @lru_cache(maxsize=1)
-def _find_font_files() -> dict[str, tuple[Path, ...]]:
-    """Tìm họ font đầy đủ đầu tiên của mỗi loại trên máy này."""
+def _available_fonts() -> dict[str, Path]:
     if sys.platform == "win32":
         roots = [Path(r"C:\Windows\Fonts")]
     elif sys.platform == "darwin":
         roots = [Path("/System/Library/Fonts"), Path("/Library/Fonts")]
     else:
         roots = [Path("/usr/share/fonts"), Path("/usr/local/share/fonts")]
-    available = {
-        f.name.lower(): f for root in roots if root.is_dir() for f in root.rglob("*.tt[fF]")
+    return {
+        f.name.lower(): f for root in roots if root.is_dir()
+        for f in root.rglob("*") if f.suffix.lower() in {".ttf", ".ttc"}
     }
+
+
+@lru_cache(maxsize=1)
+def _find_font_files() -> dict[str, tuple[Path, ...]]:
+    """Tìm họ font đầy đủ đầu tiên của mỗi loại trên máy này."""
+    available = _available_fonts()
     found: dict[str, tuple[Path, ...]] = {}
     for category, families in _FONT_FILES.items():
         for family in families:
@@ -74,7 +168,7 @@ def _find_font_files() -> dict[str, tuple[Path, ...]]:
     return found
 
 
-def _build_font_archive() -> Any:
+def _build_font_archive(target_lang: str) -> Any:
     """Tạo `Archive` của PyMuPDF chỉ chứa các file font mà `_font_face_css` dùng."""
     import pymupdf
 
@@ -82,13 +176,22 @@ def _build_font_archive() -> Any:
     for paths in _find_font_files().values():
         for path in paths:
             archive.add((path.read_bytes(), path.name))
+    for category in _FONT_FILES:
+        for name, content in _script_fonts(target_lang, category):
+            archive.add((content, name))
     return archive
 
 
 def _font_face_css(target_lang: str, category: str) -> str:
-    """Trả về luật `@font-face` cho ngôn ngữ chữ Latin; ngôn ngữ CJK dùng font có sẵn."""
+    """Trả về luật `@font-face` cho ngôn ngữ chữ Latin và Kirin; các hệ chữ khác dùng một họ font riêng."""
+    if target_lang in _SCRIPT_FONT_FILES:
+        return "".join(
+            f"@font-face {{ font-family: doc-{target_lang}; src: url({name}); font-weight:{weight};font-style:{style}; }} "
+            for (name, _), weight in zip(_script_fonts(target_lang, category), ("normal", "bold"))
+            for style in ("normal", "italic")
+        )
     paths = _find_font_files().get(category)
-    if target_lang not in {"vi", "en"} or not paths:
+    if not paths:
         return ""
     styles = ("", "font-weight:bold;", "font-style:italic;", "font-weight:bold;font-style:italic;")
     return "".join(
@@ -129,6 +232,10 @@ def _detect_font_category(font_name: str, flags: int = 0) -> str:
 
 
 def _css_font_family(target_lang: str, category: str) -> str:
+    if target_lang in COMPLEX_LANGS:
+        return f"doc-{target_lang}, sans-serif" if _script_fonts(target_lang, category) else "sans-serif"
+    if target_lang in CJK_LANGS and _script_fonts(target_lang, category):
+        return f"doc-{target_lang}, sans-serif"
     if target_lang == "ja":
         return '"Yu Gothic", "MS Gothic", "Hiragino Sans", "Noto Sans CJK JP", sans-serif'
     if target_lang == "ko":
@@ -155,7 +262,7 @@ def _int_color_to_hex(color_int: int) -> str:
 
 
 def _join_lines_smart(line_texts: list[str]) -> str:
-    """Nối các dòng bị ngắt của PDF, không chèn khoảng trắng vào giữa từ CJK."""
+    """Nối các dòng bị ngắt của PDF, không chèn khoảng trắng vào giữa từ CJK, Thái, Lào, Khmer."""
     if not line_texts:
         return ""
     out = line_texts[0].strip()
@@ -169,6 +276,8 @@ def _join_lines_smart(line_texts: list[str]) -> str:
         if out.endswith("-") and len(out) > 1 and out[-2].isalpha() and nxt_s[0].islower():
             out = out[:-1] + nxt_s
         elif _CJK_CHAR_RE.search(out[-1]) and _CJK_CHAR_RE.search(nxt_s[0]):
+            out = out + nxt_s
+        elif UNSPACED_CHAR_RE.search(out[-1]) and UNSPACED_CHAR_RE.search(nxt_s[0]):
             out = out + nxt_s
         else:
             out = f"{out} {nxt_s}"
@@ -203,18 +312,21 @@ _CMAP_CHAR_RE = re.compile(r"^<([0-9a-f]{4})>\s*<((?:[0-9a-f]{4})+)>\s*$", re.I 
 
 
 # Các font như Arial vẽ những cặp này bằng cùng một hình, và MuPDF ghi lại ký tự hiếm hơn
-_SHARED_GLYPHS = {"\u00a0": " ", "\u00ad": "-"}
+_SHARED_GLYPHS = {"\u00a0": " ", "\u00ad": "-", "\u2011": "-"}
 
 
-def _compact_character_maps(doc: Any) -> None:
+def _compact_character_maps(doc: Any, written: str = "") -> None:
     """Viết lại bảng tra hình vẽ sang chữ của mỗi font, chỉ giữ các ký tự có trong `doc`.
 
     MuPDF ghi một dòng cho mọi hình của cả font. Microsoft Word không đọc được bảng đó
     khi mở PDF và hiện ra số hiệu hình (`Takuto` thành `7DNXWR`).
+    `written` là chữ đã đưa vào `doc`: hình ghép của chữ Hindi, Khmer bị MuPDF ghi thành ký tự lạ.
     """
     used = {
-        _SHARED_GLYPHS.get(ch, ch) for page in doc for ch in page.get_text() if ch not in "\r\n"
+        _SHARED_GLYPHS.get(ch, ch) for ch in written or "".join(page.get_text() for page in doc)
+        if ch not in "\r\n"
     }
+    used |= {" "}
     for xref in range(1, doc.xref_length()):
         kind, value = doc.xref_get_key(xref, "ToUnicode")
         if kind != "xref" or doc.xref_get_key(xref, "Subtype")[1] != "/Type0":
@@ -231,7 +343,7 @@ def _compact_character_maps(doc: Any) -> None:
 
         entries: list[str] = []
         for glyph, text in sorted(glyphs.items()):
-            text = _SHARED_GLYPHS.get(text, text)
+            text = plain_arabic(_SHARED_GLYPHS.get(text, text))
             # Chữ ghép (`fi`) được đọc lại thành từng chữ rời
             if set(text) <= used or set(unicodedata.normalize("NFKC", text)) <= used:
                 encoded = text.encode("utf-16-be", "surrogatepass").hex().upper()

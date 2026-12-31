@@ -6,9 +6,9 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-SourceLang = Literal["auto", "vi", "en", "ko", "ja", "zh-CN", "zh-TW"]
-DetectedLang = Literal["vi", "en", "ko", "ja", "zh-CN", "zh-TW"]
-TargetLang = Literal["vi", "en", "ko", "ja", "zh-CN", "zh-TW"]
+SourceLang = Literal["auto", "vi", "en", "ko", "ja", "zh-CN", "zh-TW", "fr", "de", "es", "pt", "it", "ru", "id", "th", "lo", "km", "hi", "ar", "he"]
+DetectedLang = Literal["vi", "en", "ko", "ja", "zh-CN", "zh-TW", "fr", "de", "es", "pt", "it", "ru", "id", "th", "lo", "km", "hi", "ar", "he"]
+TargetLang = Literal["vi", "en", "ko", "ja", "zh-CN", "zh-TW", "fr", "de", "es", "pt", "it", "ru", "id", "th", "lo", "km", "hi", "ar", "he"]
 TranslationMode = Literal["public", "internal"]
 PrivacyLevel = Literal["public", "private"]
 
@@ -21,7 +21,7 @@ class TranslateRequest(BaseModel):
     )
     target_lang: TargetLang = Field(
         default="vi",
-        description="Target language: vi | en | ja | ko | zh-CN | zh-TW.",
+        description="Target language: vi | en | ja | ko | zh-CN | zh-TW | fr | de | es | pt | it | ru | id | th | lo | km | hi | ar | he.",
     )
     mode: TranslationMode = Field(
         default="public",

@@ -26,6 +26,8 @@ _MATH_FONT_RE = re.compile(
 # Chữ số và dấu viết bằng font thường vẫn thuộc về công thức mà chúng chạm vào
 _MATH_FILLER_RE = re.compile(r"^[\d\s()\[\]{}=+\-−±×·.,;:/|<>≤≥ˆ˜¯^~*'′]+$")
 _NOTE_MARK_RE = re.compile(r"^[\d,*†‡§()（）\[\]]+$")
+# Dấu đầu dòng thường lấy từ font ký hiệu, nhưng không phải công thức
+_SHAPE_BULLET_RE = re.compile(r"^\s*[○◯■◆◇►▶‣➢➤✓✔]\s*$")
 _VARIABLE_RE = re.compile(r"^[A-Za-zΑ-Ωα-ω]$")
 _ACCENTS = {"ˆ": "\u0302", "˜": "\u0303", "¯": "\u0304", "˙": "\u0307"}
 
@@ -151,9 +153,11 @@ def tokenize_spans(
         return _is_script(span, size, baseline)
 
     kinds: list[str] = []
-    for text, span in pieces:
+    for i, (text, span) in enumerate(pieces):
         words = text.strip()
-        if words and (is_math_span(span) or (_small(span) and _NOTE_MARK_RE.match(words))):
+        if i == 0 and len(pieces) > 1 and _SHAPE_BULLET_RE.match(text):
+            kinds.append("text")
+        elif words and (is_math_span(span) or (_small(span) and _NOTE_MARK_RE.match(words))):
             kinds.append("math")
         elif _MATH_FILLER_RE.match(text) or (_small(span) and len(text.strip()) <= 4):
             kinds.append("filler")
@@ -312,15 +316,22 @@ def reattach(text: str, math: list[InlineMath]) -> str:
     return finder.sub(_token, text)
 
 
-def keep_end_mark(source: str, translated: str, math: list[InlineMath]) -> str:
-    """Đặt lại dấu chú thích ở cuối đoạn (`…effect.¹`) nếu model bỏ mất."""
+def keep_note_marks(source: str, translated: str, math: list[InlineMath]) -> str:
+    """Đặt lại dấu chú thích ở đầu (`¹ Nguồn...`) hoặc cuối đoạn (`…effect.¹`) nếu model bỏ mất."""
+    kept = MATH_TOKEN_RE.findall(translated)
+
+    def _lost(mark: re.Match[str] | None) -> bool:
+        if mark is None or mark.group(1) in kept or int(mark.group(1)) > len(math):
+            return False
+        return re.fullmatch(r"<sup>[^<]*</sup>", math[int(mark.group(1)) - 1].markup) is not None
+
+    first = re.match(r"\s*\{\{m(\d+)\}\}\s*", source)
     last = re.search(r"\{\{m(\d+)\}\}\s*$", source)
-    if last is None or last.group(1) in MATH_TOKEN_RE.findall(translated):
-        return translated
-    index = int(last.group(1)) - 1
-    if index >= len(math) or not re.fullmatch(r"<sup>[^<]*</sup>", math[index].markup):
-        return translated
-    return translated.rstrip() + last.group(0).rstrip()
+    if first is not None and _lost(first):
+        translated = first.group(0).lstrip() + translated.lstrip()
+    if last is not None and _lost(last) and (first is None or first.group(1) != last.group(1)):
+        translated = translated.rstrip() + last.group(0).rstrip()
+    return translated
 
 
 def same_tokens(source: str, translated: str) -> bool:

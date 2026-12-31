@@ -152,6 +152,23 @@ def missing_numbers(source: str, translated: str) -> list[str]:
     return missing
 
 
+# `45-B`, `XR-200`, `12B`; không tính `9AM`, `3D`, `Q3` vì bản dịch được phép viết khác
+_CODE_RE = re.compile(
+    r"(?<![\w.,/@-])(?:[A-Z]{1,5}-\d[A-Z\d-]*|\d+-[A-Z][A-Z\d-]*|[A-Z]{1,4}\d{2,}[A-Z\d]*|\d{2,4}(?!AM|PM|KM|KG|CM|MM)[A-Z]{1,2})"
+    r"(?![\w@])"
+)
+
+
+def missing_codes(source: str, translated: str) -> list[str]:
+    """Các mã có cả chữ lẫn số của bản gốc không còn trong bản dịch."""
+
+    def _joined(value: str) -> str:
+        return re.sub(r"[\s\u2010-\u2015-]", "", unicodedata.normalize("NFKC", value)).upper()
+
+    out = _joined(translated)
+    return [code for code in dict.fromkeys(_CODE_RE.findall(source)) if _joined(code) not in out]
+
+
 def restore_citations(source: str, translated: str) -> str:
     """Vá trích dẫn mà model viết dở: `[3, Nhiệm vụ…` trở lại thành `[3, 4]. Nhiệm vụ…`."""
     src = unicodedata.normalize("NFKC", source)

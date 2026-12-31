@@ -61,8 +61,10 @@ def _run_ocr(image: Any, lang: str) -> list[_Found]:
 
 
 def _confidence(found: list[_Found]) -> float:
-    letters = sum(len(text) for _, text, _ in found)
-    return sum(score * len(text) for _, text, score in found) / letters if letters else 0.0
+    # Chữ số bộ đọc nào cũng đọc được nên không cho biết đã chọn đúng hệ chữ hay chưa
+    weights = [sum(not (ch.isdigit() or ch.isspace()) for ch in text) for _, text, _ in found]
+    letters = sum(weights)
+    return sum(score * w for (_, _, score), w in zip(found, weights)) / letters if letters else 0.0
 
 
 def _read_text(image: Any, source_lang: str) -> list[_Found]:
@@ -70,9 +72,10 @@ def _read_text(image: Any, source_lang: str) -> list[_Found]:
     if source_lang != "auto" or not found or _confidence(found) >= _GOOD_SCORE:
         return found
     # Chữ đọc không chắc: thử vài dòng với bộ đọc của các hệ chữ khác
-    rows = sorted(box for box, _, _ in found)
-    rows.sort(key=lambda box: box[1])
-    middle = rows[len(rows) // 3 : len(rows) // 3 + 8]
+    rows = sorted(found, key=lambda item: item[0][1])
+    # Lấy mẫu ở đoạn đọc kém nhất: chỗ khác có thể chỉ toàn số hoặc chữ Latin
+    start = min(range(max(1, len(rows) - 7)), key=lambda i: _confidence(rows[i : i + 8]) or 1.0)
+    middle = [box for box, _, _ in rows[start : start + 8]]
     top, bottom = int(min(b[1] for b in middle)) - 6, int(max(b[3] for b in middle)) + 6
     sample = image[max(0, top) : bottom].copy()
     best, best_score = "auto", _confidence(_run_ocr(sample, "auto")) + 0.05

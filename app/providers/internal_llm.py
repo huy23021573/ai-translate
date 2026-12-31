@@ -15,6 +15,7 @@ Cho phép so sánh các model nội bộ, và tự chọn prompt theo model:
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from typing import Any
 
 import httpx
@@ -35,6 +36,13 @@ from app.providers.base import (
     stream_mock_text,
 )
 from app.providers.openai_compat import openai_compat_complete, openai_compat_stream
+from app.providers.script_guard import (
+    GUARDED_LANGS,
+    numeric_dates,
+    read_answer,
+    response_format,
+    split_lines,
+)
 
 
 class _ProtectedTokenStreamRestorer:
@@ -175,8 +183,55 @@ class InternalLLMProvider(TranslationProvider):
             res.translated_text = restore_protected_terms(res.translated_text, token_map)
         return res
 
+    def _needs_script_guard(self, request: ProviderRequest, active_model: str) -> bool:
+        return (
+            request.target_lang in GUARDED_LANGS
+            and self.backend != "mock"
+            and is_translategemma_model(active_model)
+        )
+
+    async def _complete_in_script(self, request: ProviderRequest, active_model: str) -> ProviderResult:
+        """Dịch từng dòng, model chỉ được viết đúng bộ chữ của tiếng đích."""
+        lines: list[str] = []
+        tokens_in = tokens_out = 0
+        for start, content in split_lines(numeric_dates(request.text)):
+            if not any(ch.isalpha() for ch in content):
+                lines.append(start + content)
+                continue
+            _, prompt, token_map = self._build_prompts_for_model(replace(request, text=content), active_model)
+            protected = prompt.rsplit("\n\n\n", 1)[-1]
+            args = self._call_args(active_model, None, prompt)
+            # Câu trả lời bình thường ngắn hơn nhiều, giới hạn này để cắt khi model lặp vô tận
+            if request.temperature_override is not None:
+                args["temperature"] = request.temperature_override
+            args["max_tokens"] = min(args["max_tokens"], 60 + 2 * len(content))
+            res = await openai_compat_complete(
+                **args, extra_body={"response_format": response_format(protected, request.target_lang)}
+            )
+            tokens_in += res.input_tokens
+            tokens_out += res.output_tokens
+            text = restore_protected_terms(read_answer(res.translated_text), token_map)
+            if not text:
+                # Model lặp vô tận nên câu trả lời bị cắt: chỉ dòng này dịch lại kiểu thường
+                plain = await self._complete_once(replace(request, text=content), active_model)
+                tokens_in += plain.input_tokens
+                tokens_out += plain.output_tokens
+                text = plain.translated_text.strip()
+            lines.append(start + text)
+        return ProviderResult(
+            translated_text="\n".join(lines), provider_name=self.name, model_name=active_model,
+            input_tokens=tokens_in, output_tokens=tokens_out,
+        )
+
     async def translate(self, request: ProviderRequest) -> ProviderResult:
         active_model = self.resolve_model(request.preferred_model)
+        if self._needs_script_guard(request, active_model):
+            try:
+                return await self._complete_in_script(request, active_model)
+            except ProviderError as exc:
+                if exc.status_code is None and exc.reason != "unknown":
+                    raise  # Máy chủ không trả lời: gọi lại kiểu thường cũng vậy
+                # Máy chủ không hỗ trợ mẫu: dịch kiểu thường
         try:
             return await self._complete_once(request, active_model)
         except ProviderError as exc:
@@ -230,6 +285,15 @@ class InternalLLMProvider(TranslationProvider):
         self, request: ProviderRequest
     ) -> AsyncIterator[StreamDelta]:
         active_model = self.resolve_model(request.preferred_model)
+        if self._needs_script_guard(request, active_model):
+            # Câu trả lời có mẫu phải nhận đủ mới đọc được, nên hiện một lần
+            res = await self.translate(request)
+            yield StreamDelta(
+                text=res.translated_text, input_tokens=res.input_tokens, output_tokens=res.output_tokens,
+                model_name=res.model_name,
+            )
+            yield StreamDelta(text="", done=True, model_name=res.model_name)
+            return
         emitted_any = False
         try:
             async for delta in self._stream_once(request, active_model):

@@ -44,6 +44,8 @@ from app.documents.pdf_fonts import (
     _compact_character_maps,
     _css_font_family,
     _font_face_css,
+    _measuring_font,
+    line_heights,
 )
 from app.documents.pdf_links import (
     attach_links,
@@ -57,14 +59,31 @@ from app.documents.pdf_tables import (
     _extract_ruled_segments,
     _short_rules,
 )
+from app.documents.word_breaks import (
+    BREAK,
+    mark_breaks,
+)
+from app.pipeline.scripts import (
+    COMPLEX_LANGS,
+    RTL_LANGS,
+    UNSPACED_LANGS,
+)
+
+
+def _top_room(slot: _PdfTextSlot, target_lang: str) -> float:
+    """Chỗ trống phía trên cho dấu của chữ Thái, Hindi...: chúng nhô khỏi dòng và sẽ bị khung cắt mất."""
+    return slot.font_size * 0.6 if target_lang in COMPLEX_LANGS else 0.0
 
 
 def _slot_markup(
     slot: _PdfTextSlot, translated_text: str, math: list[InlineMath], target_lang: str
 ) -> tuple[str, Callable[[float], str]]:
     """HTML của đoạn dịch và hàm tạo CSS theo khoảng cách dòng."""
+    def _words(piece: str) -> str:
+        return html.escape(mark_breaks(piece, target_lang))
+
     markup = "".join(
-        f"<b>{html.escape(piece)}</b>" if bold else html.escape(piece)
+        f"<b>{_words(piece)}</b>" if bold else _words(piece)
         for piece, bold in bold_pieces(translated_text.strip())
     ).replace("\n", "<br/>")
     markup = restore(markup, math, markup=True)
@@ -73,6 +92,11 @@ def _slot_markup(
     if slot.is_italic:
         markup = f"<i>{markup}</i>"
 
+    side, align = "left", slot.align
+    if target_lang in RTL_LANGS:
+        # Trong khung viết từ phải sang, MuPDF hiểu ngược trái và phải
+        side, align = "right", {"left": "right", "right": "left"}.get(align, align)
+        markup = f'<div dir="rtl">{markup}</div>'
     faces = _font_face_css(target_lang, slot.font_category)
     family = _css_font_family(target_lang, slot.font_category)
 
@@ -83,11 +107,11 @@ def _slot_markup(
             f"font-size: {slot.font_size:.1f}pt; "
             f"color: {slot.color_hex}; "
             f"line-height: {line_height}; "
-            f"text-align: {slot.align}; "
+            f"text-align: {align}; "
             f"text-indent: {slot.indent:.1f}pt; "
             f"text-decoration: {'underline' if slot.underlined else 'none'}; "
             "overflow-wrap: break-word; "
-            f"margin: 0; padding: 0 0 0 {max(0.0, -slot.indent):.1f}pt; }}"
+            f"margin: 0; padding: {_top_room(slot, target_lang):.2f}pt 0 0 0; padding-{side}: {max(0.0, -slot.indent):.1f}pt; }}"
         )
 
     return markup, _css
@@ -178,22 +202,23 @@ def _keep_paragraph_gaps(
 
 
 def _fit_css(
-    markup: str, css: Callable[[float], str], box: Any, archive: Any, room: float
+    markup: str, css: Callable[[float], str], box: Any, archive: Any, room: float,
+    heights: tuple[float, float], above: float,
 ) -> tuple[str, float]:
     """`(css, chiều cao cần)` khi giữ nguyên cỡ chữ; thiếu chỗ thì chỉ thu khoảng cách dòng."""
     import pymupdf
 
     used, height = "", 0.0
-    for line_height in (1.16, 1.08):
+    for line_height in heights:
         used = css(line_height)
         story = pymupdf.Story(markup, user_css=used, archive=archive)
-        height = story.place(pymupdf.Rect(0, 0, box.width, 100000))[1][3]
+        height = story.place(pymupdf.Rect(0, 0, box.width, 100000))[1][3] - above
         if height <= room:
             break
     return used, height
 
 
-def _covered_leader(slot: _PdfTextSlot, text: str) -> Any | None:
+def _covered_leader(slot: _PdfTextSlot, text: str, target_lang: str) -> Any | None:
     """Phần hàng chấm dẫn bị bản dịch che, ước theo độ dài chữ."""
     import pymupdf
 
@@ -202,9 +227,16 @@ def _covered_leader(slot: _PdfTextSlot, text: str) -> Any | None:
     name = {"serif": "tibo" if slot.is_bold else "tiro", "mono": "cour"}.get(
         slot.font_category, "hebo" if slot.is_bold else "helv"
     )
+    own = _measuring_font(target_lang, slot.font_category, slot.is_bold)
+    if own is not None:
+        plain = mark_breaks(MATH_TOKEN_RE.sub("00", strip_tags(text)), target_lang).replace(BREAK, " ")
     ends = [0.0]
     for word in plain.split():
-        wide = pymupdf.get_text_length(word + " ", name, slot.font_size) * 1.04
+        if own is not None:
+            space = "" if target_lang in UNSPACED_LANGS else " "
+            wide = own.text_length(word + space, slot.font_size) * 1.04
+        else:
+            wide = pymupdf.get_text_length(word + " ", name, slot.font_size) * 1.04
         if ends[-1] and ends[-1] + wide > slot.insert_rect.width:
             ends.append(0.0)
         ends[-1] += wide
@@ -268,7 +300,7 @@ def _draw_translated_page(
             page.add_redact_annot(_erase_area(slot), fill=False)
             has_digital_redactions = True
     # Tên mục dịch ra dài hơn thì hàng chấm dẫn ngắn lại
-    covered = [_covered_leader(slot, text) for slot, text, _ in page_items if slot.leader is not None]
+    covered = [_covered_leader(slot, text, target_lang) for slot, text, _ in page_items if slot.leader is not None]
     covered = [area for area in covered if area is not None]
     # Công thức được chép thành hình thì hình cũ phải được xóa hết, kể cả tử số nằm cao hơn dòng
     copied = [
@@ -362,7 +394,13 @@ def _draw_translated_page(
         if d["rect"].width > 2.0
         for y in (d["rect"].y0, d["rect"].y1)
     ]
+    # Chữ không được nới đè lên dòng kẻ để điền nằm ngang chân chữ
+    borders += [
+        pymupdf.Rect(d["rect"].x0 - 1.0, d["rect"].y0 - 6.0, d["rect"].x1, d["rect"].y1)
+        for d in drawings if d["rect"].height <= 1.5 and d["rect"].width > 10.0
+    ]
     pictured: set[str] = set()
+    heights = line_heights(target_lang)
     drawn: list[tuple[_PdfTextSlot, str, str, float | None]] = []
     boxes: list[TextBox] = []
     for slot, tr_text, math in page_items:
@@ -371,7 +409,7 @@ def _draw_translated_page(
         markup, make_css = _slot_markup(slot, tr_text, math, target_lang)
         if original is not None:
             add_pictures(markup, original.parent, archive, pictured)
-        css, need = _fit_css(markup, make_css, slot.insert_rect, archive, _room_for(slot))
+        css, need = _fit_css(markup, make_css, slot.insert_rect, archive, _room_for(slot), heights, _top_room(slot, target_lang))
         narrow = slot.insert_rect.width < page.rect.width * 0.3
         if can_grow and narrow and need > slot.insert_rect.height:
             others = [item[0].redact_rect for item in page_items if item[0] is not slot]
@@ -380,7 +418,7 @@ def _draw_translated_page(
             slot.insert_rect = _widen_box(
                 slot, others, [*still, *kept_text, *pictures, *borders], text_area
             )
-            css, need = _fit_css(markup, make_css, slot.insert_rect, archive, _room_for(slot))
+            css, need = _fit_css(markup, make_css, slot.insert_rect, archive, _room_for(slot), heights, _top_room(slot, target_lang))
         old = slot.redact_rect
         middle = ((old.x0 + old.x1) / 2, (old.y0 + old.y1) / 2)
         # Nhãn nằm trong hình thì không thể đẩy hình ra
@@ -423,6 +461,8 @@ def _draw_translated_page(
         # Hình công thức ở dòng cuối nhô xuống dưới chân dòng, không nới thì mất mẫu số
         spare = slot.font_size * 0.6 if "<img " in markup else 1.0
         box = slot.insert_rect + (0, 0, 0, spare if height is not None else 0)
+        if target_lang in COMPLEX_LANGS:
+            box.y0 -= _top_room(slot, target_lang)
         sheet.insert_htmlbox(
             box, markup, css=css, archive=archive, scale_low=1 if height is not None else 0
         )
@@ -431,7 +471,8 @@ def _draw_translated_page(
             tuple(slot.redact_rect): slot.insert_rect + (0, 0, 0, 1.0) for slot, *_ in drawn
         })
         sheet_doc.subset_fonts()
-        _compact_character_maps(sheet_doc)
+        written = "".join(restore(strip_tags(text), math, markup=False) for _, text, math in page_items)
+        _compact_character_maps(sheet_doc, written if target_lang in COMPLEX_LANGS else "")
         with pymupdf.open(
             stream=sheet_doc.tobytes(garbage=4, deflate=True), filetype="pdf"
         ) as ready:

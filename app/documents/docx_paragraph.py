@@ -27,8 +27,8 @@ _ORDINAL_RE = re.compile(r"\s*(?:st|nd|rd|th)\s*", re.IGNORECASE)
 # Đơn vị có số mũ mà model đã viết hẳn thành chữ (`mét vuông`)
 _UNIT_RE = re.compile(r"(?:[kcdmµ]?m|ft)([23²³])")
 _UNIT_WORDS = {
-    "2": re.compile(r"vuông|square|平方|平米|제곱", re.IGNORECASE),
-    "3": re.compile(r"khối|cubic|立方|立米|세제곱", re.IGNORECASE),
+    "2": re.compile(r"vuông|square|平方|平米|제곱|carrée?s?\b|quadrat|cuadrad|quadrad|квадратн|persegi|ตารางเมตร|ຕາ[ລຣ]າງ|ແມັດກາ|ការ៉េ|वर्ग|مربع|מ.?ר\b|רבוע", re.IGNORECASE),
+    "3": re.compile(r"khối|cubic|立方|立米|세제곱|\bcubes?\b|kubik|cúbic|\bcubi|кубич|kubik|ลูกบาศก์|ກ້ອນ|គូប|घन|مكعب|מעוקב", re.IGNORECASE),
 }
 # Thẻ con của `<w:r>` là chữ thường, `run.text` đọc và ghi được
 _TEXT_TAGS = {"t", "noBreakHyphen", "softHyphen", "cr"}
@@ -107,7 +107,8 @@ class _Part:
         return "".join(
             f"<r{tag}>{group.text}</r{tag}>"
             for index, group in enumerate(self.groups)
-            for tag in [index + BOLD_TAG_BASE if group.bold else index]
+            # Liên kết cũng được đánh dấu như chữ đậm, nếu không bản dịch mất chỗ bấm
+            for tag in [index + BOLD_TAG_BASE if group.bold or group.link is not None else index]
         )
 
 

@@ -1,6 +1,6 @@
 # AI Translate — Dịch Văn Bản & Tài Liệu Đa Ngôn Ngữ (Công khai & Nội bộ)
 
-Ứng dụng Web & API dịch thuật hai chiều (**Tiếng Việt ↔ Anh • Nhật • Hàn • Trung Giản thể • Trung Phồn thể**) viết bằng **Python + FastAPI**, hỗ trợ cả **dịch văn bản thời gian thực (SSE Streaming)** và **dịch file tài liệu (`.pdf`, `.docx`, `.doc`) giữ nguyên bố cục, bảng biểu** kèm giao diện đối chiếu song song.
+Ứng dụng Web & API dịch thuật hai chiều (**Tiếng Việt ↔ Anh • Nhật • Hàn • Trung Giản thể • Trung Phồn thể • Pháp • Đức • Tây Ban Nha • Bồ Đào Nha • Ý • Nga • Indonesia • Thái • Lào • Khmer • Hindi • Ả Rập • Do Thái**) viết bằng **Python + FastAPI**, hỗ trợ cả **dịch văn bản thời gian thực (SSE Streaming)** và **dịch file tài liệu (`.pdf`, `.docx`, `.doc`) giữ nguyên bố cục, bảng biểu** kèm giao diện đối chiếu song song.
 
 ---
 
@@ -11,7 +11,7 @@
   - **Nội bộ (`internal`):** Sử dụng LLM tự host trong mạng LAN/on-premise (Ollama / vLLM) — hỗ trợ song song **`TranslateGemma 12B`** (`translategemma:12b`, chuyên dịch bám sát nguyên tác) và **`Qwen3 14B`** (`qwen3:14b`, đa năng, văn phong mượt) để chọn nhanh và so sánh trực tiếp ngay trên giao diện; dữ liệu được xử lý 100% nội bộ.
   - **Tự động phát hiện dữ liệu nhạy cảm:** Dù đang ở chế độ Công khai, nếu văn bản hoặc bất kỳ trang nào trong file chứa Email, SĐT, CCCD/CMND, API Key/JWT, số thẻ tín dụng (Luhn) hoặc nhãn mật, hệ thống tự động khóa toàn bộ phiên dịch sang **Nội bộ**, tuyệt đối không gửi dữ liệu ra ngoài và không lưu lịch sử trình duyệt.
 - **Dịch hai chiều & Chống sót chữ CJK tự động:**
-  - Dịch linh hoạt 2 chiều giữa `vi`, `en`, `ja`, `ko`, `zh-CN`, `zh-TW` (có tự động nhận diện ngôn ngữ `auto` và cảnh báo khi chọn nhầm ngôn ngữ nguồn).
+  - Dịch linh hoạt 2 chiều giữa `vi`, `en`, `ja`, `ko`, `zh-CN`, `zh-TW`, `fr`, `de`, `es`, `pt`, `it`, `ru`, `id`, `th`, `lo`, `km`, `hi`, `ar`, `he` (có tự động nhận diện ngôn ngữ `auto` và cảnh báo khi chọn nhầm ngôn ngữ nguồn).
   - Chia nhỏ đoạn thông minh cho văn bản CJK kết hợp cơ chế tự phát hiện & hậu biên tập 2 tầng khi model để sót ký tự nguồn.
 - **Dịch tài liệu giữ nguyên cấu trúc & Đối chiếu song song (`.pdf`, `.docx`, `.doc`):**
   - **PDF Hybrid (`Paddle PP-DocLayout-M` + `PyMuPDF` + `PaddleOCR`):** Dùng AI thị giác của Paddle (`PP-DocLayout-M`) nhận diện chính xác tọa độ khung đoạn văn, tiêu đề, bảng biểu và bảo vệ vùng công thức toán / biểu đồ / con dấu; kết hợp `PyMuPDF` trích xuất chữ vector giữ nguyên 100% khung bảng, màu chữ, cỡ chữ, căn lề từng cột (`left` / `center` / `right`); tự động kích hoạt `PaddleOCR` (`PP-OCRv5_mobile`) nếu gặp trang PDF Scan từ ảnh.

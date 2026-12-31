@@ -54,6 +54,19 @@
               <option value="ko">Tiếng Hàn</option>
               <option value="zh-CN">Trung (Giản)</option>
               <option value="zh-TW">Trung (Phồn)</option>
+              <option value="fr">Tiếng Pháp</option>
+              <option value="de">Tiếng Đức</option>
+              <option value="es">Tiếng Tây Ban Nha</option>
+              <option value="pt">Tiếng Bồ Đào Nha</option>
+              <option value="it">Tiếng Ý</option>
+              <option value="ru">Tiếng Nga</option>
+              <option value="id">Tiếng Indonesia</option>
+              <option value="th">Tiếng Thái</option>
+              <option value="lo">Tiếng Lào</option>
+              <option value="km">Tiếng Khmer</option>
+              <option value="hi">Tiếng Hindi</option>
+              <option value="ar">Tiếng Ả Rập</option>
+              <option value="he">Tiếng Do Thái</option>
             </select>
 
             <button type="button" id="swapLangBtn" class="swap-btn" title="Đảo chiều ngôn ngữ" aria-label="Đảo chiều dịch">
@@ -67,6 +80,19 @@
               <option value="ko">Tiếng Hàn</option>
               <option value="zh-CN">Trung (Giản)</option>
               <option value="zh-TW">Trung (Phồn)</option>
+              <option value="fr">Tiếng Pháp</option>
+              <option value="de">Tiếng Đức</option>
+              <option value="es">Tiếng Tây Ban Nha</option>
+              <option value="pt">Tiếng Bồ Đào Nha</option>
+              <option value="it">Tiếng Ý</option>
+              <option value="ru">Tiếng Nga</option>
+              <option value="id">Tiếng Indonesia</option>
+              <option value="th">Tiếng Thái</option>
+              <option value="lo">Tiếng Lào</option>
+              <option value="km">Tiếng Khmer</option>
+              <option value="hi">Tiếng Hindi</option>
+              <option value="ar">Tiếng Ả Rập</option>
+              <option value="he">Tiếng Do Thái</option>
             </select>
           </div>
         </div>
@@ -161,6 +187,7 @@
           </div>
 
           <textarea
+            dir="auto"
             id="sourceText"
             class="editor-area"
             placeholder="Nhập hoặc dán văn bản cần dịch...&#10;&#10;Nhấn Ctrl + Enter để dịch nhanh."
@@ -202,7 +229,7 @@
             <div id="outputPlaceholder" class="output-placeholder">
               Bản dịch sẽ hiển thị tại đây.
             </div>
-            <div id="outputRaw" class="output-text hidden"></div>
+            <div id="outputRaw" dir="auto" class="output-text hidden"></div>
           </div>
 
           <!-- Dòng thông tin ngắn ở cuối -->
@@ -368,6 +395,6 @@
     <div id="historyList" class="history-list"></div>
   </aside>
 
-  <script src="/static/app.js?v=20261229d"></script>
+  <script src="/static/app.js?v=20261230d"></script>
 </body>
 </html>

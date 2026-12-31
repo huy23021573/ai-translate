@@ -10,6 +10,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from app.documents.page_text import draw_watermark, lift_watermark
+
 # Phần khoảng trắng được phép lấy bớt, và khoảng trắng nhỏ nhất đáng lấy (pt)
 _GAP_SHARE = 0.4
 _MIN_GAP = 12.0
@@ -224,17 +226,19 @@ def plan_page(
                 solids.append(box)
     # Chữ giữ nguyên mà trang không có lớp chữ (bản scan) thì dùng khung đo được
     solids += unread
+    # Khung của nét kẻ không gồm độ dày; cắt sát quá thì mép nét bị vẽ lại thành một vạch mờ
     edges = [
         (y, r.x0, r.x1)
         for d in drawings
-        for r in [d["rect"]]
-        for y in (r.y0, r.y1)
+        for r, pen in [(d["rect"], float(d.get("width") or 0.0) / 2)]
+        for y in (r.y0 - pen, r.y1 + pen)
         if r.width > 2.0
     ]
     # Nét kẻ dày: cắt ở giữa nét thì phần kéo giãn sẽ thành một mảng đen
     bars = [
-        (d["rect"].y0 - 0.2, d["rect"].y1 + _STRIP + 0.4)
+        (d["rect"].y0 - pen - 0.2, d["rect"].y1 + pen + _STRIP + 0.4)
         for d in drawings
+        for pen in [float(d.get("width") or 0.0) / 2]
         if d["rect"].width > 2.0 and d["rect"].height <= 6.0
     ]
 
@@ -253,7 +257,7 @@ def plan_page(
                 bottom = min(bottom, other.y0)
         for y, x0, x1 in edges:
             if y > middle and x0 < box.rect.x1 and x1 > box.rect.x0:
-                bottom = min(bottom, y - 0.6)
+                bottom = min(bottom, y - 1.0)
         short = box.need - _room(bottom)
         if short <= 0.5:
             continue
@@ -421,6 +425,8 @@ def apply_plan(page: Any, plan: PagePlan) -> None:
         images=pymupdf.PDF_REDACT_IMAGE_NONE, graphics=pymupdf.PDF_REDACT_LINE_ART_NONE
     )
     rest = _without_moved_text(before, plan)
+    # Dấu chìm chạy chéo cả trang: cắt trang thành dải để giãn thì nó bị đứt ngang
+    slanted = lift_watermark(page, [before[number] for number in {0, rest}])
     after = pymupdf.open()
     sheet = after.new_page(width=width, height=new_height)
 
@@ -454,7 +460,8 @@ def apply_plan(page: Any, plan: PagePlan) -> None:
         bottom = plan.map_y(at)
         for x0, x1 in _columns(at - _STRIP, at):
             _copy(
-                pymupdf.Rect(x0, bottom - amount, x1, bottom),
+                # Gối lên hai dải bên cạnh một chút để đường kẻ dọc không có khía ở chỗ nối
+                pymupdf.Rect(x0, bottom - amount - 0.2, x1, bottom + 0.2),
                 pymupdf.Rect(x0, at - _STRIP, x1, at),
                 plain,
             )
@@ -479,6 +486,10 @@ def apply_plan(page: Any, plan: PagePlan) -> None:
                     plain,
                 )
                 break
+
+    for mark in slanted:
+        box = pymupdf.Rect(mark[0]["bbox"])
+        draw_watermark(page, sheet, [mark], plan.map_y((box.y0 + box.y1) / 2) - (box.y0 + box.y1) / 2)
 
     origin = page.mediabox
     for xref, _, _ in page.annot_xrefs():

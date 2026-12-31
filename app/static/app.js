@@ -11,6 +11,19 @@
     ko: "Tiếng Hàn",
     "zh-CN": "Trung (Giản)",
     "zh-TW": "Trung (Phồn)",
+    fr: "Tiếng Pháp",
+    de: "Tiếng Đức",
+    es: "Tiếng Tây Ban Nha",
+    pt: "Tiếng Bồ Đào Nha",
+    it: "Tiếng Ý",
+    ru: "Tiếng Nga",
+    id: "Tiếng Indonesia",
+    th: "Tiếng Thái",
+    lo: "Tiếng Lào",
+    km: "Tiếng Khmer",
+    hi: "Tiếng Hindi",
+    ar: "Tiếng Ả Rập",
+    he: "Tiếng Do Thái",
   };
 
   const MODEL_DISPLAY_NAMES = {
@@ -455,11 +468,15 @@
       const lostNumbers = data.format_warnings.find((w) => w.startsWith("number_mismatch:"));
       if (lostNumbers) {
         const list = escapeHtml(lostNumbers.slice("number_mismatch:".length));
-        addAlert("warn", `Hãy đối chiếu lại các con số sau, chưa thấy trong bản dịch: <strong>${list}</strong>`);
+        addAlert("warn", `Hãy đối chiếu lại các số, mã sau, chưa thấy trong bản dịch: <strong>${list}</strong>`);
+      }
+      const maybeReversed = data.format_warnings.includes("prohibition_may_be_reversed");
+      if (maybeReversed) {
+        addAlert("warn", "Bản gốc có câu cấm nhưng bản dịch có thể đã đổi nghĩa thành cho phép hoặc bắt buộc, hãy đối chiếu lại câu đó.");
       }
       if (hasLeak) {
         addAlert("warn", "Bản dịch vẫn còn sót một số từ ngôn ngữ gốc, bạn nên kiểm tra lại câu đó.");
-      } else {
+      } else if (!maybeReversed || data.format_warnings.length > 1) {
         addAlert("warn", "Một số định dạng hoặc biến trong văn bản gốc có thể đã thay đổi, vui lòng kiểm tra lại.");
       }
     }
@@ -897,6 +914,7 @@
 
       const text = document.createElement("div");
       text.className = "pdf-draft-text";
+      text.dir = "auto"; // tiếng Ả Rập, Do Thái viết từ phải sang trái
       text.dataset.block = key;
       (block.pieces || [[block.text, false]]).forEach(([words, isBold]) => {
         const piece = document.createElement(isBold ? "b" : "span");
@@ -907,7 +925,7 @@
       text.style.fontStyle = block.italic ? "italic" : "normal";
       text.style.textAlign = block.align || "left";
       text.style.textIndent = `${(block.indent || 0) * 100}cqw`;
-      text.style.paddingLeft = `${Math.max(0, -(block.indent || 0)) * 100}cqw`;
+      text.style.paddingInlineStart = `${Math.max(0, -(block.indent || 0)) * 100}cqw`;
       text.style.textDecoration = block.underlined ? "underline" : "none";
       placeOnPage(text, block.rect);
       text.style.minHeight = text.style.height;
@@ -940,12 +958,12 @@
     const segAttr = block.seg_id ? ` data-seg-id="${block.seg_id}"` : "";
     const alignStyle = block.align && block.align !== "left" ? ` style="text-align:${block.align}"` : "";
     if (block.tag === "h1" || block.tag === "h2" || block.tag === "h3") {
-      return `<${block.tag} class="docx-block"${segAttr}${alignStyle}>${htmlBody}</${block.tag}>`;
+      return `<${block.tag} dir="auto" class="docx-block"${segAttr}${alignStyle}>${htmlBody}</${block.tag}>`;
     }
     if (block.tag === "li") {
-      return `<div class="docx-block docx-li"${segAttr}${alignStyle}>${htmlBody}</div>`;
+      return `<div dir="auto" class="docx-block docx-li"${segAttr}${alignStyle}>${htmlBody}</div>`;
     }
-    return `<p class="docx-block"${segAttr}${alignStyle}>${htmlBody}</p>`;
+    return `<p dir="auto" class="docx-block"${segAttr}${alignStyle}>${htmlBody}</p>`;
   }
 
   function buildDocxTableHtml(tableItem, sideKey) {

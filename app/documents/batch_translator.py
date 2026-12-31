@@ -16,9 +16,19 @@ import re
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from typing import Any
 
 from app.documents.inline_math import MATH_TOKEN_RE
-from app.documents.inline_tags import from_markdown, to_markdown
+from app.documents.inline_tags import (
+    bold_phrases,
+    count_bold,
+    from_markdown,
+    from_quotes,
+    mark_phrases,
+    strip_tags,
+    to_markdown,
+    to_quotes,
+)
 from app.documents.options import TranslationOptions
 from app.models.schemas import (
     DetectedLang,
@@ -62,6 +72,7 @@ from app.providers.base import (
     ProviderResult,
     TranslationProvider,
 )
+from app.providers.script_guard import GUARDED_LANGS
 from app.routing.fallback import ProviderAttempts
 from app.routing.router import RoutingDecision
 
@@ -89,6 +100,30 @@ _SENTENCE_GAP_RE = re.compile(
 )
 # Số đoạn đã dịch đưa kèm mỗi lô, và độ dài tối đa của từng đoạn
 _MAX_EXAMPLES, _MAX_EXAMPLE_CHARS = 3, 400
+
+
+# Nhãn ngắn không có số; cả nhãn có thể nằm trong một thẻ đậm
+_LABEL_RE = re.compile(r"(?P<open><r(?P<n>\d+)>)?(?P<text>[^\W\d_][^<>{}\n*\d]{0,29})(?P<close></r(?P=n)>)?")
+
+
+def label_runs(
+    group: list[tuple[int, str]], langs: list[Any], skipped: set[int]
+) -> list[list[tuple[int, str]]]:
+    """Các dãy từ 2 đến 8 nhãn ngắn liền nhau, cùng ngôn ngữ."""
+    runs: list[list[tuple[int, str]]] = [[]]
+    for u_idx, text in group:
+        match = _LABEL_RE.fullmatch(text)
+        short = match is not None and bool(match["open"]) == bool(match["close"]) and len(match["text"].split()) <= 4
+        # Tiếng Trung, Nhật viết liền nên phải đếm theo chữ
+        short = short and len(_CJK_CHAR_RE.findall(match["text"])) <= 12
+        if not short or u_idx in skipped or re.search(r"[.!?。！？:：]$", match["text"]):
+            runs.append([])
+            continue
+        last = runs[-1]
+        if last and (len(last) >= 8 or last[-1][0] != u_idx - 1 or langs[last[-1][0]] != langs[u_idx]):
+            runs.append([])
+        runs[-1].append((u_idx, text))
+    return [run for run in runs if len(run) >= 2]
 
 
 def is_translatable_segment(text: str) -> bool:
@@ -564,6 +599,7 @@ class BatchSegmentTranslator:
                 source_lang=lang,
                 target_lang=target_lang,
                 allowed_terms=allowed_terms,
+                source_text=plain_src,
             )
             unfaithful = lang != target_lang and bool(
                 find_untranslated_lines(plain_src, plain_cleaned, allowed_terms=allowed_terms)
@@ -663,6 +699,24 @@ class BatchSegmentTranslator:
             # Từ in đậm được đánh dấu `**như thế này**`, model sẽ tự giữ lại.
             sem = asyncio.Semaphore(4)
 
+            async def _recover_bold(source: str, first: str, numbers: list[int], lang: DetectedLang) -> str:
+                """Model bỏ dấu đậm: dịch lại với ngoặc kép, chưa được thì dịch riêng từng cụm rồi tìm trong câu."""
+                phrases = bold_phrases(source)
+                if len(phrases) != len(numbers):
+                    return first
+                if quoted := to_quotes(source):
+                    answer = await self.service.translate(_segment_request(quoted, lang))
+                    stats.add_response(answer)
+                    again = from_quotes(answer.translated_text, numbers, phrases)
+                    kept = set(MATH_TOKEN_RE.findall(first)) <= set(MATH_TOKEN_RE.findall(again))
+                    if again and kept:
+                        return again
+                answers = [await self.service.translate(_segment_request(p, lang)) for p in phrases[:4]]
+                for answer in answers:
+                    stats.add_response(answer)
+                found = mark_phrases(strip_tags(first), [a.translated_text for a in answers], numbers)
+                return found if count_bold(found) >= count_bold(first) else first
+
             async def _translate_one_tg(u_idx: int, raw_seg: str) -> None:
                 nonlocal done_count
                 marked, tag_numbers = to_markdown(raw_seg)
@@ -674,12 +728,42 @@ class BatchSegmentTranslator:
                 translated_unique[u_idx] = from_markdown(
                     single_resp.translated_text, tag_numbers, clean_src
                 )
+                if count_bold(translated_unique[u_idx]) < len(tag_numbers) <= 6:
+                    async with sem:
+                        translated_unique[u_idx] = await _recover_bold(
+                            clean_src, translated_unique[u_idx], tag_numbers, segment_langs[u_idx]
+                        )
                 stats.add_response(single_resp)
                 done_count += 1
                 await self._notify(progress_cb, done_count, total_unique, "translating")
 
+            async def _translate_labels(run: list[tuple[int, str]]) -> None:
+                """Dịch chung các nhãn ngắn đứng cạnh nhau: `Minutes` cạnh `Error rate` là phút, không phải biên bản."""
+                nonlocal done_count
+                labels = [_LABEL_RE.fullmatch(text) for _, text in run]
+                sources = [m["text"] for m in labels if m]
+                async with sem:
+                    answer = await self.service.translate(
+                        _segment_request("\n".join(sources), segment_langs[run[0][0]])
+                    )
+                stats.add_response(answer)
+                lines = [line.strip() for line in answer.translated_text.split("\n") if line.strip()]
+                if len(lines) != len(run):
+                    return
+                for (u_idx, _), label, line in zip(run, labels, lines):
+                    text = _checked(label["text"], line, segment_langs[u_idx]) if label else ""
+                    if not text or "**" in text:
+                        continue
+                    translated_unique[u_idx] = f"{label['open'] or ''}{text}{label['close'] or ''}"
+                    done_count += 1
+                await self._notify(progress_cb, done_count, total_unique, "translating")
+
             for group in groups:
-                await asyncio.gather(*(_translate_one_tg(i, s) for i, s in group))
+                skipped = {i for i, _ in group if i in mixed_segments}
+                # Lào, Khmer phải dịch từng dòng nên không gộp
+                runs = [] if target_lang in GUARDED_LANGS else label_runs(group, segment_langs, skipped)
+                await asyncio.gather(*(_translate_labels(run) for run in runs))
+                await asyncio.gather(*(_translate_one_tg(i, s) for i, s in group if i not in translated_unique))
                 for u_idx, _ in group:
                     _show(u_idx, translated_unique[u_idx])
             groups = []

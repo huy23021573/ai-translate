@@ -46,6 +46,7 @@ from app.documents.pdf_lines import (
     _find_code_lines,
     _first_line_indent,
     _is_figure_cell,
+    _is_rtl,
     _join_fractions,
     _join_heading_numbers,
     _join_inline_fragments,
@@ -117,6 +118,11 @@ class _PdfTextSlot:
     # Trang scan: nét vẽ và hình đo được trên ảnh, vì trong PDF chỉ có một ảnh cả trang
     drawings: list[dict[str, Any]] | None = None
     pictures: list[Any] = field(default_factory=list)
+    # Mép phải xa nhất mà chữ được nới tới
+    free_right: float = 0.0
+    # Như trên nhưng không tính ranh giới cột, chỉ tính thứ nằm ngang hàng
+    band_right: float = 0.0
+    cell_rect: Any = None
     leader: Any = None  # hàng chấm dẫn của mục lục nằm sau chữ
     line_count: int = 1
     # Nét gạch chân của chữ gốc, xóa đi cùng với chữ
@@ -125,6 +131,108 @@ class _PdfTextSlot:
     @property
     def tagged_text(self) -> str:
         return tag_ranges(self.text, self.bold_ranges)
+
+
+def _is_running_line(rect: Any, page_rect: Any) -> bool:
+    """Dòng ở lề trên hoặc lề dưới trang."""
+    return rect.y1 < page_rect.y0 + page_rect.height * 0.07 or rect.y0 > page_rect.y1 - page_rect.height * 0.07
+
+
+def face_right(slots: list[_PdfTextSlot], page: Any) -> None:
+    """Đổi chữ căn trái sang căn phải cho bản dịch Ả Rập, Do Thái; cột và ô bảng vẫn ở chỗ cũ.
+
+    Khoảng thụt bên trái trong bản gốc thành khoảng thụt bên phải.
+    """
+    if not slots:
+        return
+    drawings = slots[0].drawings if slots[0].drawings is not None else page.get_drawings()
+    shapes = [d["rect"] for d in drawings]
+    bars = [rect for rect in shapes if rect.height <= 1.5 and rect.width > 10.0]
+    frames = [
+        rect for rect in shapes
+        if rect.width > 60.0 and rect.height > 20.0 and rect.width < page.rect.width * 0.95
+    ]
+    cells = [slot for slot in slots if slot.in_table]
+    edges: dict[int, float] = {}
+
+    def _below(slot: _PdfTextSlot) -> _PdfTextSlot | None:
+        old = slot.redact_rect
+        near = [
+            other for other in slots
+            if other is not slot
+            and -2.0 <= other.redact_rect.y0 - old.y1 <= 45.0
+            and abs(other.redact_rect.x0 - old.x0) <= 8.0
+        ]
+        return min(near, key=lambda other: other.redact_rect.y0, default=None)
+
+    def _table_edge(slot: _PdfTextSlot) -> float:
+        """Mép phải của bảng cùng lề trái với đoạn, nếu đoạn được phép kéo tới đó."""
+        starts = min((c.cell_rect.x0 for c in cells if c.cell_rect is not None), default=None)
+        if starts is None or abs(starts - slot.redact_rect.x0) > 8.0:
+            return 0.0
+        ends = max(c.cell_rect.x1 for c in cells if c.cell_rect is not None)
+        return ends if ends <= slot.free_right + 3.0 else 0.0
+
+    def _edge(slot: _PdfTextSlot) -> float:
+        if id(slot) in edges:
+            return edges[id(slot)]
+        old = slot.redact_rect
+        edges[id(slot)] = old.x1
+        box = min((f for f in frames if f.contains(old)), key=lambda f: f.width * f.height, default=None)
+        if slot.cell_rect is not None:
+            edge = slot.cell_rect.x1 - max(1.5, min(old.x0 - slot.cell_rect.x0, 12.0))
+        elif box is not None:
+            edge = min(box.x1 - (old.x0 - box.x0), slot.band_right)
+        elif slot.line_count > 1:
+            edge = wide if (wide := _table_edge(slot)) else old.x1
+        else:
+            bullet = _BULLET_START_RE.match(slot.text) is not None
+            above = [
+                other for other in slots
+                if bullet and not other.in_table and _BULLET_START_RE.match(other.text) is None
+                and other.redact_rect.y1 <= old.y0 + 2.0
+                and 3.0 < old.x0 - other.redact_rect.x0 <= 60.0
+            ]
+            below = _below(slot)
+            if above:
+                lead = max(above, key=lambda other: other.redact_rect.y1)
+                edge = min(_edge(lead) - (old.x0 - lead.redact_rect.x0), slot.band_right)
+            elif below is not None and (below.in_table or not _table_edge(slot)):
+                # Tiêu đề về cùng mép phải với đoạn văn hoặc bảng ngay dưới nó
+                edge = _edge(below)
+                if below.in_table:
+                    edge = max(c.insert_rect.x1 for c in cells if c.redact_rect.y0 >= old.y1 - 2.0)
+                edge = min(edge, slot.band_right)
+            else:
+                edge = _table_edge(slot) or max(
+                    (
+                        other.redact_rect.x1 for other in slots
+                        if not other.in_table and abs(other.redact_rect.x0 - old.x0) <= 3.0
+                        and other.redact_rect.x1 <= slot.free_right + 1.0
+                    ),
+                    default=old.x1,
+                )
+        edges[id(slot)] = edge = max(old.x1, edge)
+        return edge
+
+    turned = [
+        slot for slot in slots
+        if slot.align == "left" and slot.leader is None and not _is_running_line(slot.redact_rect, page.rect)
+    ]
+    for slot in turned:
+        edge, old = _edge(slot), slot.redact_rect
+        # Chỗ trống để điền nằm sau nhãn thì nhãn phải đứng yên
+        if not slot.in_table and any(
+            old.y0 < bar.y0 < old.y1 + 3.0 and old.x1 - 1.0 <= bar.x0 < edge + 6.0 for bar in bars
+        ):
+            edge = old.x1
+        edges[id(slot)] = edge
+    for slot in turned:
+        slot.align = "right"
+        moved = edges[id(slot)] - slot.redact_rect.x1
+        slot.insert_rect.x1 = edges[id(slot)]
+        if slot.line_count > 1 and slot.cell_rect is None and moved > 3.0:
+            slot.insert_rect.x0 += moved  # Đoạn văn giữ nguyên bề rộng
 
 
 def _separate_boxes(slots: list[_PdfTextSlot]) -> None:
@@ -243,8 +351,10 @@ def _extract_page_slots(
         text_dict = read_page_text(page)
     try:
         drawings = [d["rect"] for d in page.get_drawings()]
+        image_rects = [pymupdf.Rect(info["bbox"]) for info in page.get_image_info()]
     except Exception:  # noqa: BLE001 - hình vector bị hỏng không được làm dừng việc dịch
         drawings = []
+        image_rects = []
     # Ô tích ngăn cách hai cụm chữ hai bên, và bản dịch không được đè lên nó
     box_sides = [
         (float(x), float(box.y0), float(box.y1))
@@ -287,7 +397,8 @@ def _extract_page_slots(
     all_fragments, leaders = _set_leaders_apart(all_fragments)
     all_fragments = _join_fractions(all_fragments, _short_rules(page), math_store)
     if any(frag["rtl"] for frag in all_fragments):
-        all_fragments = _join_rtl_rows(all_fragments)
+        sides = [(float(x), float(box.y0), float(box.y1)) for box in image_rects for x in (box.x0, box.x1)]
+        all_fragments = _join_rtl_rows(all_fragments, [*v_lines, *sides])
     for dots, number in leaders:
         kept_rects.extend([dots] if number is None else [dots, number])
     all_fragments = _join_heading_numbers(_join_justified_rows(all_fragments))
@@ -545,6 +656,15 @@ def _extract_page_slots(
                 if kept.x1 <= r.x0 + 1.0:
                     left_limit = max(left_limit, kept.x1 + 2.5)
 
+        # Dòng kẻ để điền đứng sau nhãn: nhãn dài hơn không được đè lên nó
+        blanks = [
+            bar.x0 for bar in drawings
+            if bar.height <= 1.5 and bar.width > 10.0 and bar.x0 >= r.x1 - 1.0
+            and (r.y0 + r.y1) / 2 < bar.y0 <= r.y1 + 3.0
+        ]
+        if cell_rect is None and len(g_lines) == 1 and blanks:
+            right_limit = min(right_limit, max(r.x1, min(blanks) - 2.0))
+
         # Biểu tượng nhỏ đứng ngay cạnh chữ
         for icon in icons:
             if icon.y1 > r.y0 + 1.0 and icon.y0 < r.y1 - 1.0:
@@ -552,6 +672,17 @@ def _extract_page_slots(
                     right_limit = min(right_limit, max(r.x1, icon.x0 - 1.0))
                 if icon.x1 <= r.x0 + 2.0:
                     left_limit = max(left_limit, min(r.x0, icon.x1 + 1.0))
+
+        # Hình nằm ngang hàng với chữ, như nhãn `Hình:` đứng trước hình
+        for shape in [*drawings, *image_rects]:
+            if (
+                cell_rect is None and shape.height > item["size"] * 1.8 and shape.width > 20.0
+                and shape.y1 > r.y0 + 1.0 and shape.y0 < r.y1 - 1.0
+            ):
+                if shape.x0 >= r.x1 - item["size"] * 0.5:
+                    right_limit = min(right_limit, max(r.x1, shape.x0 - 2.0))
+                if shape.x1 <= r.x0 + 2.0:
+                    left_limit = max(left_limit, min(r.x0, shape.x1 + 2.0))
 
         # Tiêu đề trong mục lục được lấn lên hàng chấm dẫn, chỉ dừng trước số trang
         leader = next(
@@ -589,6 +720,9 @@ def _extract_page_slots(
             and reg_rect.width <= max(r.width * 1.6, r.width + 85.0)
         ):
             insert_x1 = min(right_limit, max(r.x1 + 12.0, reg_rect.x1 - 1.0))
+            if len(g_lines) == 1 and not in_list:
+                # Tiêu đề một dòng, bên phải còn trống: bản dịch dài hơn vẫn được nằm trên một dòng
+                insert_x1 = max(insert_x1, min(right_limit, r.x0 + r.width * 1.5))
         else:
             insert_x1 = min(right_limit, max(r.x1 + 36.0, r.x0 + r.width * 1.75))
         if cell_rect is None:
@@ -765,6 +899,15 @@ def _extract_page_slots(
             insert_x1 = r.x1
             insert_x0 = max(left_limit, min(r.x0, r.x1 - max(r.width * 2.1, r.width + 44.0)))
 
+        if (
+            align == "left" and cell_rect is None and len(g_lines) == 1 and has_band_neighbor
+            and _is_running_line(r, page_rect)
+            and r.x0 > (page_rect.x0 + page_rect.x1) / 2 and r.x1 >= text_right - 5.0
+        ):
+            # Dòng ở góc phải đầu trang: bản dịch dài hơn thì lấn sang trái
+            align, insert_x1 = "right", r.x1
+            insert_x0 = max(left_limit, r.x1 - r.width * 2.1)
+
         if cell_rect is None and any(line.get("rtl") for line in g_lines):
             # Bản dịch viết từ trái sang phải nên bắt đầu ở lề trái của cột
             same_right = [
@@ -774,7 +917,18 @@ def _extract_page_slots(
             if align != "center" or len(same_right) > len(g_lines):
                 align = "left"
                 insert_x0 = max(left_limit, min(rect.x0 for rect in same_right))
+                if len(g_lines) >= 2 and r.width >= page_rect.width * 0.3:
+                    insert_x0 = r.x0  # Đoạn nhiều dòng đã cho biết lề trái của chính nó
+                elif table_cells and abs(max(cell.x1 for cell in table_cells) - r.x1) <= 8.0:
+                    insert_x0 = max(left_limit, min(insert_x0, min(cell.x0 for cell in table_cells)))
                 insert_x1 = max(r.x1, insert_x0 + 20.0)
+
+        if cell_rect is not None and align != "center" and _is_rtl(item["text"]):
+            # Chữ Ả Rập nằm sát mép phải của ô; bản dịch bắt đầu ở mép trái, cách viền một khoảng như vậy
+            align = "left"
+            pad = min(12.0, max(3.0, cell_rect.x1 - r.x1))
+            insert_x0 = max(c_x0, min(r.x0, cell_rect.x0 + pad))
+            insert_x1 = max(r.x1, c_x1)
 
         indent = _first_line_indent(g_lines) if align == "left" and cell_rect is None else 0.0
         if indent > 0 and len(leaders) >= 3:
@@ -810,7 +964,8 @@ def _extract_page_slots(
 
         insert_rect = pymupdf.Rect(
             final_x0,
-            max(page_rect.y0 + 1.5, r.y0 - 1.0),
+            # Khung chữ Thái cao hơn chữ nên có khi lấn lên trên viền ô
+            max(page_rect.y0 + 1.5, r.y0 - 1.0, cell_rect.y0 + 1.0 if cell_rect is not None else 0.0),
             final_x1,
             max(r.y1, bottom_limit),
         )
@@ -833,6 +988,9 @@ def _extract_page_slots(
             _PdfTextSlot(
                 underlines=underlines,
                 leader=leader,
+                free_right=right_limit,
+                band_right=band_right_limit,
+                cell_rect=cell_rect,
                 line_count=len({round(line["rect"].y1 / (item["size"] * 0.7)) for line in g_lines}),
                 underlined=drawn_under >= sum(line["rect"].width for line in g_lines) * 0.8,
                 page_index=page_index,
